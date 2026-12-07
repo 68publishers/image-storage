@@ -16,6 +16,11 @@ class DriverProxy extends AbstractDriver
         private readonly CommandExecutorInterface $commandExecutor,
     ) {}
 
+    public function getDriver(): AbstractDriver
+    {
+        return $this->driver;
+    }
+
     /**
      * @param array<int, mixed> $arguments
      */

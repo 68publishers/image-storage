@@ -1,0 +1,10 @@
+image_storage:
+	limits:
+		# e.g. ENV variables left empty
+		max_width: ''
+		max_height: null
+		max_pixels: ::strval('')
+		imagick:
+			memory: ::strval('')
+			disk: ::strval('')
+			time: ::strval('')

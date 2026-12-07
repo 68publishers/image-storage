@@ -28,6 +28,12 @@ final class ErrorResponse implements ApplicationResponse
     public function send(IRequest $httpRequest, IResponse $httpResponse): void
     {
         $httpResponse->setCode($this->exception->getHttpCode());
+        $httpResponse->setHeader('Content-Type', 'application/json; charset=utf-8');
+        $httpResponse->setHeader('X-Content-Type-Options', 'nosniff');
+
+        if (null !== $this->exception->getRetryAfter()) {
+            $httpResponse->setHeader('Retry-After', (string) $this->exception->getRetryAfter());
+        }
 
         echo json_encode([
             'code' => $this->exception->getHttpCode(),

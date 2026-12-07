@@ -11,7 +11,7 @@ final class StorageConfig
 {
     public FilesystemConfig $source_filesystem;
 
-    public string $server;
+    public ServerConfig $server;
 
     public bool $route;
 

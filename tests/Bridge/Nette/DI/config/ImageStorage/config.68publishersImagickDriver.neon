@@ -1,0 +1,2 @@
+image_storage:
+	driver: 68publishers.imagick
