@@ -6,6 +6,7 @@ namespace SixtyEightPublishers\ImageStorage\Config;
 
 use SixtyEightPublishers\ImageStorage\Exception\InvalidArgumentException;
 use function filter_var;
+use function intdiv;
 use function is_int;
 use function is_string;
 use function preg_match;
@@ -60,8 +61,25 @@ final class ImageLimits
         $this->maxPixels = $this->toInt($maxPixels, 'max_pixels');
         $this->imagickMemory = $this->toBytes($imagickMemory, 'imagick.memory');
         $this->imagickDisk = $this->toBytes($imagickDisk, 'imagick.disk')
-            ?? (null !== $this->maxPixels ? self::DEFAULT_DISK_BYTES_PER_PIXEL * $this->maxPixels : null);
+            ?? (null !== $this->maxPixels ? $this->multiplySaturated($this->maxPixels, self::DEFAULT_DISK_BYTES_PER_PIXEL) : null);
         $this->imagickTime = $this->toInt($imagickTime, 'imagick.time');
+    }
+
+    /**
+     * The ImageMagick list length limit for max_frames: ImageMagick rejects a list as long as the limit, so max_frames + 1 (saturated).
+     */
+    public function getListLengthLimit(): ?int
+    {
+        if (null === $this->maxFrames) {
+            return null;
+        }
+
+        return PHP_INT_MAX > $this->maxFrames ? $this->maxFrames + 1 : PHP_INT_MAX;
+    }
+
+    private function multiplySaturated(int $value, int $multiplier): int
+    {
+        return intdiv(PHP_INT_MAX, $multiplier) < $value ? PHP_INT_MAX : $value * $multiplier;
     }
 
     private function isEmpty(int|string|null $value): bool

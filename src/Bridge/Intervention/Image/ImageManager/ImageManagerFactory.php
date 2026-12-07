@@ -55,7 +55,7 @@ final class ImageManagerFactory implements ImageManagerFactoryInterface
 
         if (defined('Imagick::RESOURCETYPE_LISTLENGTH')) {
             # ImageMagick rejects a list as long as the limit, so the allowed number of frames + 1
-            $resources[Imagick::RESOURCETYPE_LISTLENGTH] = null !== $limits->maxFrames ? $limits->maxFrames + 1 : null;
+            $resources[Imagick::RESOURCETYPE_LISTLENGTH] = null !== $limits->maxFrames ? $limits->getListLengthLimit() : null;
         }
 
         foreach ($resources as $type => $limit) {

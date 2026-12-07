@@ -99,6 +99,21 @@ final class ImageStorageExtensionLimitsTest extends TestCase
         Assert::same(5, (int) Imagick::getResourceLimit(Imagick::RESOURCETYPE_TIME));
     }
 
+    public function testEmptyLockFactoryShouldMeanDefault(): void
+    {
+        $optionConfig = sys_get_temp_dir() . '/' . uniqid('ImageStorageTest', true) . '.neon';
+        # e.g. an empty ENV variable
+        file_put_contents($optionConfig, "image_storage:\n\tstorages:\n\t\timages:\n\t\t\tserver:\n\t\t\t\tlock_factory: ''\n");
+
+        try {
+            $container = ContainerFactory::create([__DIR__ . '/config/ImageStorage/config.imageServer.neon', $optionConfig]);
+        } finally {
+            @unlink($optionConfig);
+        }
+
+        $this->assertImageServerFactory($container, 'images', 3600, false, 5, 30);
+    }
+
     public function testLockFactoryShouldNotBeAutowired(): void
     {
         $container = ContainerFactory::create(__DIR__ . '/config/ImageStorage/config.imageServer.neon');
@@ -155,7 +170,7 @@ final class ImageStorageExtensionLimitsTest extends TestCase
         assert($response instanceof ErrorResponse);
         Assert::same(400, $response->getException()->getHttpCode());
         Assert::same('Bad request.', $response->getException()->getMessage());
-        Assert::same('400', $storage->getFilesystem()->read('cache://test/w:0/wide.png.failed'));
+        Assert::match('400 %d%:%d%', $storage->getFilesystem()->read('cache://test/w:0/wide.png.failed'));
 
         # the variant within the limits is still generated
         Assert::type(ImageResponse::class, $this->request($storage, 'test/w:200/wide.png'));
@@ -174,7 +189,7 @@ final class ImageStorageExtensionLimitsTest extends TestCase
         assert($response instanceof ErrorResponse);
         Assert::same(400, $response->getException()->getHttpCode());
         Assert::type(ImageLimitExceededException::class, $response->getException()->getPrevious());
-        Assert::same('400', $storage->getFilesystem()->read('cache://test/w:5001/small.png.failed'));
+        Assert::match('400 %d%:%d%', $storage->getFilesystem()->read('cache://test/w:5001/small.png.failed'));
 
         Assert::type(ImageResponse::class, $this->request($storage, 'test/w:5000/small.png'));
     }

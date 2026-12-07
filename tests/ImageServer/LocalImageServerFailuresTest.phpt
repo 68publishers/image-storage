@@ -62,6 +62,7 @@ require __DIR__ . '/../bootstrap.php';
 final class LocalImageServerFailuresTest extends TestCase
 {
     private const VARIANT = 'path/w:100/image.png';
+    private const SOURCE = 'path/image';
     private const MARKER = 'cache://path/w:100/image.png.failed';
     private const LOCK_KEY = '68publishers-image-storage:images:path/w:100/image.png';
 
@@ -157,7 +158,7 @@ final class LocalImageServerFailuresTest extends TestCase
         Assert::false($firstResponseException->isExpected());
         Assert::null($firstResponseException->getRetryAfter());
         Assert::true($filesystem->fileExists(self::MARKER));
-        Assert::same('500', $filesystem->read(self::MARKER));
+        Assert::same($this->createMarker($filesystem, 500), $filesystem->read(self::MARKER));
 
         # createResource() is expected once only
         $responseException = $this->requestError($server);
@@ -217,13 +218,45 @@ final class LocalImageServerFailuresTest extends TestCase
         $imageStorage->shouldReceive('createResource')->once()->andThrow($this->createDecodingException(new ImagickException('insufficient image data in file', 425)));
 
         Assert::same(500, $this->requestError($server)->getHttpCode());
-        Assert::same('500', $filesystem->read(self::MARKER));
+        Assert::same($this->createMarker($filesystem, 500), $filesystem->read(self::MARKER));
         Assert::same(500, $this->requestError($server)->getHttpCode());
     }
 
     private function createDecodingException(ImagickException $imagickException): FilesystemException
     {
         return new FilesystemException('Unable to create image "path/image".', 0, new NotReadableException('Unable to read image from path.', 0, $imagickException));
+    }
+
+    public function testFailureOfReplacedSourceShouldNotBeRemembered(): void
+    {
+        $filesystem = $this->createFilesystem();
+        $imageStorage = $this->createImageStorage($filesystem);
+        $server = $this->createServer($imageStorage, failedVariantTtl: 3600);
+        $resource = Mockery::mock(ResourceInterface::class);
+        $calls = 0;
+
+        $imageStorage->shouldReceive('createResource')->twice()->andReturnUsing(function () use ($filesystem, $resource, &$calls): ResourceInterface {
+            if (1 < ++$calls) {
+                return $resource;
+            }
+
+            # another request replaces the source (and deletes the markers) while this one decodes the previous source
+            $filesystem->write('source://' . self::SOURCE, '... a new and bigger source ...');
+
+            throw new FilesystemException('Unable to create image.', 0, new NotReadableException('Unable to read image.'));
+        });
+        $imageStorage->shouldReceive('save')->once()->with($resource)->andReturn(self::VARIANT);
+
+        Assert::same(500, $this->requestError($server)->getHttpCode());
+        # the marker belongs to the previous source
+        Assert::true($filesystem->fileExists(self::MARKER));
+        Assert::notSame($this->createMarker($filesystem, 500), $filesystem->read(self::MARKER));
+
+        # the replaced source is generated, the marker is deleted
+        $response = $this->createServer($imageStorage, failedVariantTtl: 3600, responseFactory: $this->expectImageResponse())->getImageResponse($this->createRequest());
+
+        Assert::same('image', $response->type);
+        Assert::false($filesystem->fileExists(self::MARKER));
     }
 
     public function testFailedVariantShouldKeepBadRequestStatus(): void
@@ -238,7 +271,7 @@ final class LocalImageServerFailuresTest extends TestCase
         $imageStorage->shouldReceive('save')->once()->with($resource)->andThrow(new ModifierException('The resulting size of the image 1x0 is not valid.'));
 
         Assert::same(400, $this->requestError($server)->getHttpCode());
-        Assert::same('400', $filesystem->read(self::MARKER));
+        Assert::same($this->createMarker($filesystem, 400), $filesystem->read(self::MARKER));
         Assert::same(400, $this->requestError($server)->getHttpCode());
     }
 
@@ -248,7 +281,7 @@ final class LocalImageServerFailuresTest extends TestCase
     public function testFailedVariantShouldBeGeneratedAgainAfterTtl(int $age, bool $generated): void
     {
         $filesystem = $this->createLocalFilesystem();
-        $filesystem->write(self::MARKER, '500');
+        $filesystem->write(self::MARKER, $this->createMarker($filesystem, 500));
         touch($this->tmpDir . '/path/w:100/image.png.failed', time() - $age);
 
         $imageStorage = $this->createImageStorage($filesystem);
@@ -272,7 +305,8 @@ final class LocalImageServerFailuresTest extends TestCase
     {
         return [
             'expired' => [3600, true],
-            'before the expiration' => [3598, false],
+            # far from the expiration, a slow runner must not expire it
+            'before the expiration' => [60, false],
         ];
     }
 
@@ -348,7 +382,7 @@ final class LocalImageServerFailuresTest extends TestCase
         $filesystem = $this->createFilesystem();
         $imageStorage = $this->createImageStorage($filesystem, variantExists: [false, static function () use ($filesystem): bool {
             # the other request failed while this one was waiting for the lock
-            $filesystem->write(self::MARKER, '500');
+            $filesystem->write(self::MARKER, $this->createMarker($filesystem, 500));
 
             return false;
         }]);
@@ -526,7 +560,12 @@ final class LocalImageServerFailuresTest extends TestCase
     {
         $imageStorage = Mockery::mock(ImageStorageInterface::class);
         $pathInfo = Mockery::mock(PathInfoInterface::class);
-        $variant ??= Mockery::mock(PathInfoInterface::class);
+        if (null === $variant) {
+            $variant = Mockery::mock(PathInfoInterface::class);
+            $source = Mockery::mock(PathInfoInterface::class);
+            $variant->shouldReceive('withModifiers')->with(null)->andReturn($source);
+            $source->shouldReceive('getPath')->andReturn(self::SOURCE);
+        }
 
         $imageStorage->shouldReceive('getConfig')->andReturn($this->createConfig());
         $imageStorage->shouldReceive('getSignatureStrategy')->andReturn(null);
@@ -566,7 +605,24 @@ final class LocalImageServerFailuresTest extends TestCase
     {
         return new MountManager([
             'cache' => new Filesystem(new InMemoryFilesystemAdapter()),
+            'source' => $this->createSourceFilesystem(),
         ]);
+    }
+
+    private function createSourceFilesystem(): Filesystem
+    {
+        $filesystem = new Filesystem(new InMemoryFilesystemAdapter());
+        $filesystem->write(self::SOURCE, '... source ...');
+
+        return $filesystem;
+    }
+
+    /**
+     * "<HTTP code> <size>:<last modified>" of the current source
+     */
+    private function createMarker(FilesystemOperator $filesystem, int $code): string
+    {
+        return $code . ' ' . $filesystem->fileSize('source://' . self::SOURCE) . ':' . $filesystem->lastModified('source://' . self::SOURCE);
     }
 
     private function createLocalFilesystem(): MountManager
@@ -575,6 +631,7 @@ final class LocalImageServerFailuresTest extends TestCase
 
         return new MountManager([
             'cache' => new Filesystem(new LocalFilesystemAdapter($this->tmpDir)),
+            'source' => $this->createSourceFilesystem(),
         ]);
     }
 }

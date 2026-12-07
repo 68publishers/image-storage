@@ -72,6 +72,27 @@ final class ImageLimitsTest extends TestCase
         Assert::same(6400, (new ImageLimits(maxPixels: '100', imagickDisk: ''))->imagickDisk);
     }
 
+    public function testDerivedDiskShouldNotOverflow(): void
+    {
+        $maxSafePixels = intdiv(PHP_INT_MAX, 64);
+
+        Assert::same($maxSafePixels * 64, (new ImageLimits(maxPixels: $maxSafePixels))->imagickDisk);
+        # 64 × max_pixels would be a float
+        Assert::same(PHP_INT_MAX, (new ImageLimits(maxPixels: $maxSafePixels + 1))->imagickDisk);
+        Assert::same(PHP_INT_MAX, (new ImageLimits(maxPixels: PHP_INT_MAX))->imagickDisk);
+        # an explicit disk limit is kept
+        Assert::same(1024, (new ImageLimits(maxPixels: PHP_INT_MAX, imagickDisk: '1K'))->imagickDisk);
+    }
+
+    public function testListLengthLimitShouldBeMaxFramesPlusOne(): void
+    {
+        Assert::null((new ImageLimits())->getListLengthLimit());
+        Assert::same(101, (new ImageLimits(maxFrames: 100))->getListLengthLimit());
+        Assert::same(PHP_INT_MAX, (new ImageLimits(maxFrames: PHP_INT_MAX - 1))->getListLengthLimit());
+        # saturated, not a float
+        Assert::same(PHP_INT_MAX, (new ImageLimits(maxFrames: PHP_INT_MAX))->getListLengthLimit());
+    }
+
     public function testDefaultDiskShouldBeDerivedFromMaxPixels(): void
     {
         Assert::same(6400, (new ImageLimits(maxPixels: '100'))->imagickDisk);

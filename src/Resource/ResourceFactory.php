@@ -213,11 +213,20 @@ final class ResourceFactory implements ResourceFactoryInterface
             );
         }
 
+        # the stream is copied from its current position (a non-seekable stream may be partially read)
+        try {
+            $position = $stream->tell();
+        } catch (RuntimeException) {
+            $position = null;
+        }
+
+        $size = $stream->getSize();
+
         return $this->createTmpFileResource(
             pathInfo: $pathInfo,
             location: get_debug_type($stream),
             source: $stream,
-            expectedSize: $stream->getSize(),
+            expectedSize: null !== $size && null !== $position ? $size - $position : null,
         );
     }
 
@@ -426,8 +435,10 @@ final class ResourceFactory implements ResourceFactoryInterface
 
         $maxFrames = $limits->maxFrames;
 
-        if (null !== $maxFrames && defined(Imagick::class . '::RESOURCETYPE_LISTLENGTH')) {
-            $resourceLimits[Imagick::RESOURCETYPE_LISTLENGTH] = $maxFrames + 1;
+        $listLength = $limits->getListLengthLimit();
+
+        if (null !== $listLength && defined(Imagick::class . '::RESOURCETYPE_LISTLENGTH')) {
+            $resourceLimits[Imagick::RESOURCETYPE_LISTLENGTH] = $listLength;
         }
 
         $savedLimits = [];
@@ -463,9 +474,9 @@ final class ResourceFactory implements ResourceFactoryInterface
         } catch (ImagickException $e) {
             $imagickErrors = new ImagickErrors();
 
-            if (null !== $maxFrames && $imagickErrors->isListLengthExceeded($e)) {
+            if (null !== $maxFrames && null !== $listLength && $imagickErrors->isListLengthExceeded($e)) {
                 # the exact number is not known, at least one frame more than allowed
-                throw new ImageLimitExceededException($location, ImageLimitExceededException::LIMIT_FRAMES, $maxFrames + 1, $maxFrames);
+                throw new ImageLimitExceededException($location, ImageLimitExceededException::LIMIT_FRAMES, $listLength, $maxFrames);
             }
 
             # e.g. the time limit, the decoder would fail the same way; not an image error

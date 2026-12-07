@@ -186,6 +186,9 @@ final class LocalImageServer implements ImageServerInterface
                 $this->assertNotFailedRecently($pathInfo);
             }
 
+            # before the copy, a source replaced meanwhile must not be marked by a failure of the previous one
+            $sourceRevision = 0 < $this->failedVariantTtl ? $this->getSourceRevision($pathInfo) : '';
+
             try {
                 return $this->imageStorage->save(
                     $this->imageStorage->createResource($pathInfo),
@@ -195,7 +198,7 @@ final class LocalImageServer implements ImageServerInterface
             } catch (Throwable $e) {
                 # only a failure that repeats (invalid input, an undecodable source), not e.g. a failed write
                 if ($this->isPermanentFailure($e)) {
-                    $this->writeFailedMarker($pathInfo, $this->getHttpCode($e));
+                    $this->writeFailedMarker($pathInfo, $this->getHttpCode($e), $sourceRevision);
                 }
 
                 throw $e;
@@ -257,7 +260,16 @@ final class LocalImageServer implements ImageServerInterface
                 return;
             }
 
-            $code = 400 === (int) $filesystem->read($markerPath) ? 400 : 500;
+            # "<HTTP code> <revision of the source>"
+            $marker = explode(' ', $filesystem->read($markerPath), 2);
+            $code = 400 === (int) $marker[0] ? 400 : 500;
+
+            # the source was replaced after the failure, e.g. while the failed request was running
+            if (($marker[1] ?? '') !== $this->getSourceRevision($pathInfo)) {
+                $filesystem->delete($markerPath);
+
+                return;
+            }
         } catch (LeagueFilesystemException) {
             return;
         }
@@ -268,16 +280,31 @@ final class LocalImageServer implements ImageServerInterface
         )), expected: true);
     }
 
-    private function writeFailedMarker(PathInfoInterface $pathInfo, int $code): void
+    private function writeFailedMarker(PathInfoInterface $pathInfo, int $code, string $sourceRevision): void
     {
         if (0 >= $this->failedVariantTtl) {
             return;
         }
 
         try {
-            $this->imageStorage->getFilesystem()->write($this->getFailedMarkerPath($pathInfo), (string) $code);
+            $this->imageStorage->getFilesystem()->write($this->getFailedMarkerPath($pathInfo), $code . ' ' . $sourceRevision);
         } catch (LeagueFilesystemException) {
             # the original error is more important
+        }
+    }
+
+    /**
+     * The size and the time of the last modification of the source, an empty string if they are not available.
+     */
+    private function getSourceRevision(PathInfoInterface $pathInfo): string
+    {
+        $sourcePath = ImagePersisterInterface::FILESYSTEM_PREFIX_SOURCE . $pathInfo->withModifiers(null)->getPath();
+        $filesystem = $this->imageStorage->getFilesystem();
+
+        try {
+            return $filesystem->fileSize($sourcePath) . ':' . $filesystem->lastModified($sourcePath);
+        } catch (LeagueFilesystemException) {
+            return '';
         }
     }
 

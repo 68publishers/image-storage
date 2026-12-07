@@ -138,6 +138,17 @@ final class ResourceFactoryImagickLimitsTest extends TestCase
         Assert::same(2, $nextCore->getNumberImages());
     }
 
+    public function testMaxFramesShouldNotOverflow(): void
+    {
+        # max_frames + 1 for the list length would be a float
+        $limits = new ImageLimits(maxFrames: PHP_INT_MAX);
+        $resource = $this->createResourceFactory('68publishers.imagick', (new TestImages())->animatedGif(3, 10, 10), $limits)->createResource($this->createPathInfo());
+        $core = $resource->getSource()->getCore();
+        assert($core instanceof Imagick);
+
+        Assert::same(3, $core->getNumberImages());
+    }
+
     public function testImageWithManyFramesShouldBeRejectedQuickly(): void
     {
         $limits = new ImageLimits(maxFrames: 100);
