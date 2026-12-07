@@ -86,6 +86,7 @@ use function array_map;
 use function array_merge;
 use function array_unique;
 use function assert;
+use function in_array;
 use function is_array;
 use function is_string;
 use function is_subclass_of;
@@ -151,12 +152,15 @@ final class ImageStorageExtension extends CompilerExtension implements FileStora
                             ->default(self::IMAGE_SERVER_LOCAL),
                         'failed_variant_ttl' => $number(),
                         'lock_wait' => $number(),
-                        'lock_factory' => Expect::anyOf(Expect::string(), Expect::type(Statement::class))->nullable(),
+                        # an empty string (e.g. an empty ENV variable) is the default, the same as for the other options
+                        'lock_factory' => Expect::anyOf(Expect::string(), Expect::type(Statement::class))
+                            ->nullable()
+                            ->before(static fn (mixed $lockFactory): mixed => '' === $lockFactory ? null : $lockFactory),
                     ])->before(static fn (mixed $server): mixed => is_string($server) ? ['type' => $server] : $server) # the short form "server: local"
                         ->castTo(ServerConfig::class)
                         ->assert(
                             handler: static fn (ServerConfig $server): bool => self::IMAGE_SERVER_LOCAL === $server->type
-                                || (null === $server->failed_variant_ttl && null === $server->lock_wait && null === $server->lock_factory),
+                                || (in_array($server->failed_variant_ttl, [null, ''], true) && in_array($server->lock_wait, [null, ''], true) && null === $server->lock_factory),
                             description: 'The options failed_variant_ttl, lock_wait and lock_factory apply to the local image server only.',
                         ),
                     'route' => Expect::bool(false),
@@ -527,8 +531,7 @@ final class ImageStorageExtension extends CompilerExtension implements FileStora
                 $imageServerDefinition->setFactory(LocalImageServerFactory::class, [
                     'responseFactory' => new Reference($this->prefix('image_server_response_factory')),
                     'failedVariantTtl' => $imageStorageConfig->server->failed_variant_ttl,
-                    # an empty string (e.g. an empty ENV variable) is the default, the same as for the other options
-                    'lockFactory' => '' === $imageStorageConfig->server->lock_factory ? null : $imageStorageConfig->server->lock_factory,
+                    'lockFactory' => $imageStorageConfig->server->lock_factory,
                     'lockWait' => $imageStorageConfig->server->lock_wait,
                     # the lock expires after the time a generation can take
                     'maxGenerationTime' => new Statement([new Reference($this->prefix('limits')), '$imagickTime']),
