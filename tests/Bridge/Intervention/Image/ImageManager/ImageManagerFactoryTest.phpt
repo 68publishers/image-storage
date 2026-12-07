@@ -11,6 +11,7 @@ use SixtyEightPublishers\ImageStorage\Bridge\Intervention\Image\Imagick\Driver a
 use SixtyEightPublishers\ImageStorage\Config\ImageLimits;
 use Tester\Assert;
 use Tester\TestCase;
+use function in_array;
 
 require __DIR__ . '/../../../../bootstrap.php';
 
@@ -27,11 +28,19 @@ final class ImageManagerFactoryTest extends TestCase
         Imagick::RESOURCETYPE_LISTLENGTH,
     ];
 
+    /** @var array<int, int> resource type => the sentinel value ImageMagick accepted */
+    private array $sentinels = [];
+
     protected function setUp(): void
     {
-        # the limits are global, every test starts with the same sentinel values
+        # the limits are global, every test starts with sentinel values;
+        # ImageMagick can cap a value (a policy or a maximum of the version, e.g. the width to 32000), so the accepted value is the sentinel
         foreach (self::RESOURCES as $type) {
             Imagick::setResourceLimit($type, 999_999);
+            $this->sentinels[$type] = (int) Imagick::getResourceLimit($type);
+
+            # a sentinel equal to a value set by the tests would prove nothing
+            Assert::false(in_array($this->sentinels[$type], [31, 32, 33, 34, 34 * 64, 35 * 1024 ** 2, 36 * 1024 ** 2, 37], true), "Sentinel of the resource $type.");
         }
     }
 
@@ -104,7 +113,7 @@ final class ImageManagerFactoryTest extends TestCase
         (new ImageManagerFactory(new ImageLimits(...$limits)))->create(['driver' => '68publishers.imagick']);
 
         foreach (self::RESOURCES as $type) {
-            Assert::same($expected[$type] ?? 999_999, (int) Imagick::getResourceLimit($type), "Resource $type");
+            Assert::same($expected[$type] ?? $this->sentinels[$type], (int) Imagick::getResourceLimit($type), "Resource $type");
         }
     }
 
@@ -132,7 +141,7 @@ final class ImageManagerFactoryTest extends TestCase
     private function assertSentinels(): void
     {
         foreach (self::RESOURCES as $type) {
-            Assert::same(999_999, (int) Imagick::getResourceLimit($type), "Resource $type");
+            Assert::same($this->sentinels[$type], (int) Imagick::getResourceLimit($type), "Resource $type");
         }
     }
 
