@@ -380,17 +380,23 @@ final class LocalImageServerFailuresTest extends TestCase
     {
         $store = new InMemoryStore();
         $filesystem = $this->createFilesystem();
-        $imageStorage = $this->createImageStorage($filesystem, variantExists: [false, static function () use ($filesystem): bool {
+        $marker = $this->createMarker($filesystem, 500);
+        $imageStorage = $this->createImageStorage($filesystem, variantExists: [false, static function () use ($filesystem, $marker): bool {
             # the other request failed while this one was waiting for the lock
-            $filesystem->write(self::MARKER, $this->createMarker($filesystem, 500));
+            $filesystem->write(self::MARKER, $marker);
 
             return false;
         }]);
         $imageStorage->shouldNotReceive('createResource');
 
         $server = $this->createServer($imageStorage, failedVariantTtl: 3600, lockFactory: new LockFactory($store));
+        $responseException = $this->requestError($server);
 
-        Assert::same(500, $this->requestError($server)->getHttpCode());
+        # the error repeated from the marker, not an internal error of the test
+        Assert::same(500, $responseException->getHttpCode());
+        Assert::true($responseException->isExpected());
+        Assert::type(InvalidStateException::class, $responseException->getPrevious());
+        Assert::same('Generating of the image "cache://path/w:100/image.png.failed" failed recently, see the previous error.', $responseException->getPrevious()->getMessage());
         $this->assertLockReleased($store);
     }
 

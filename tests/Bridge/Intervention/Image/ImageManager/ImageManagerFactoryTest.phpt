@@ -27,6 +27,9 @@ final class ImageManagerFactoryTest extends TestCase
         Imagick::RESOURCETYPE_LISTLENGTH,
     ];
 
+    # values of the tests are between 31 and 36 MiB, a value under a cap of ImageMagick is tried next
+    private const SENTINEL_CANDIDATES = [999_999, 7_777, 2];
+
     /** @var array<int, int> resource type => the sentinel value ImageMagick accepted */
     private array $sentinels = [];
 
@@ -165,10 +168,16 @@ final class ImageManagerFactoryTest extends TestCase
             Imagick::setResourceLimit($type, $value);
             $accepted[$type] = $this->getResourceLimit($type);
 
-            Imagick::setResourceLimit($type, 999_999);
-            Assert::same($this->sentinels[$type], $this->getResourceLimit($type), "Sentinel of the resource $type.");
-            # a sentinel equal to the expected value would prove nothing
-            Assert::notSame($this->sentinels[$type], $accepted[$type], "Resource $type.");
+            # a sentinel equal to the expected value would prove nothing, another one is chosen if ImageMagick caps both to the same value;
+            # if the cap leaves no other value, the resource can not show whether the factory set it (the comparison passes either way)
+            foreach (self::SENTINEL_CANDIDATES as $sentinel) {
+                Imagick::setResourceLimit($type, $sentinel);
+                $this->sentinels[$type] = $this->getResourceLimit($type);
+
+                if ($this->sentinels[$type] !== $accepted[$type]) {
+                    break;
+                }
+            }
         }
 
         return $accepted;

@@ -114,6 +114,21 @@ final class ImageStorageExtensionLimitsTest extends TestCase
         $this->assertImageServerFactory($container, 'images', 3600, false, 5, 30);
     }
 
+    public function testEmptyLocalServerOptionsShouldBeAllowedForExternalServer(): void
+    {
+        $optionConfig = sys_get_temp_dir() . '/' . uniqid('ImageStorageTest', true) . '.neon';
+        # e.g. ENV variables shared by local and external storages, left empty
+        file_put_contents($optionConfig, "image_storage:\n\tstorages:\n\t\timages:\n\t\t\tserver:\n\t\t\t\tfailed_variant_ttl: ''\n\t\t\t\tlock_wait: ''\n\t\t\t\tlock_factory: ''\n");
+
+        try {
+            $container = ContainerFactory::create([__DIR__ . '/config/ImageStorage/config.error.localServerOptionsWithExternalServer.neon', $optionConfig]);
+        } finally {
+            @unlink($optionConfig);
+        }
+
+        Assert::type(ExternalImageServerFactory::class, $container->getService('image_storage.image_server_factory.images'));
+    }
+
     public function testLockFactoryShouldNotBeAutowired(): void
     {
         $container = ContainerFactory::create(__DIR__ . '/config/ImageStorage/config.imageServer.neon');
