@@ -527,7 +527,8 @@ final class ImageStorageExtension extends CompilerExtension implements FileStora
                 $imageServerDefinition->setFactory(LocalImageServerFactory::class, [
                     'responseFactory' => new Reference($this->prefix('image_server_response_factory')),
                     'failedVariantTtl' => $imageStorageConfig->server->failed_variant_ttl,
-                    'lockFactory' => $imageStorageConfig->server->lock_factory,
+                    # an empty string (e.g. an empty ENV variable) is the default, the same as for the other options
+                    'lockFactory' => '' === $imageStorageConfig->server->lock_factory ? null : $imageStorageConfig->server->lock_factory,
                     'lockWait' => $imageStorageConfig->server->lock_wait,
                     # the lock expires after the time a generation can take
                     'maxGenerationTime' => new Statement([new Reference($this->prefix('limits')), '$imagickTime']),

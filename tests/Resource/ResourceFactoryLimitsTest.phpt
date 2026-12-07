@@ -6,6 +6,7 @@ namespace SixtyEightPublishers\ImageStorage\Tests\Resource;
 
 use GuzzleHttp\Psr7\FnStream;
 use GuzzleHttp\Psr7\LimitStream;
+use GuzzleHttp\Psr7\NoSeekStream;
 use GuzzleHttp\Psr7\Stream;
 use GuzzleHttp\Psr7\Utils;
 use Intervention\Image\Image;
@@ -15,6 +16,7 @@ use League\Flysystem\InMemory\InMemoryFilesystemAdapter;
 use League\Flysystem\MountManager;
 use Mockery;
 use Mockery\MockInterface;
+use RuntimeException;
 use SixtyEightPublishers\FileStorage\Config\ConfigInterface;
 use SixtyEightPublishers\FileStorage\Exception\FilesystemException;
 use SixtyEightPublishers\FileStorage\PathInfoInterface as FilePathInfoInterface;
@@ -368,6 +370,32 @@ final class ResourceFactoryLimitsTest extends TestCase
             FilesystemException::class,
             'Unable to read the whole file "%a%", 27 of 1000 B read.',
         );
+    }
+
+    public function testPartiallyReadPsrStreamShouldBeCopiedFromItsPosition(): void
+    {
+        $image = Mockery::mock(Image::class);
+        $imageManager = $this->createImageManager('gd');
+        $imageManager->shouldReceive('make')->once()->andReturn($image);
+        # a non-seekable stream with the image after a prefix the caller already read
+        $stream = new NoSeekStream(Utils::streamFor('PREFIX' . $this->images->pngHeader(100, 100)));
+        $stream->read(6);
+
+        Assert::same($image, $this->createResourceFactory($imageManager, '')->createResourceFromPsrStream($this->createPathInfo(), $stream)->getSource());
+    }
+
+    public function testPsrStreamWithUnknownPositionShouldNotBeCheckedForSize(): void
+    {
+        $image = Mockery::mock(Image::class);
+        $imageManager = $this->createImageManager('gd');
+        $imageManager->shouldReceive('make')->once()->andReturn($image);
+        $stream = FnStream::decorate(Utils::streamFor($this->images->pngHeader(100, 100)), [
+            'isSeekable' => static fn (): bool => false,
+            'tell' => static fn (): int => throw new RuntimeException('Unable to determine the position.'),
+            'getSize' => static fn (): int => 1000,
+        ]);
+
+        Assert::same($image, $this->createResourceFactory($imageManager, '')->createResourceFromPsrStream($this->createPathInfo(), $stream)->getSource());
     }
 
     public function testLimitsShouldNotBeCheckedWithoutLimits(): void
