@@ -11,6 +11,7 @@ use Nette\Http\UrlScript;
 use Psr\Log\LoggerInterface;
 use Psr\Log\LoggerTrait;
 use Psr\Log\LogLevel;
+use RuntimeException;
 use SixtyEightPublishers\FileStorage\FileStorageInterface;
 use SixtyEightPublishers\FileStorage\FileStorageProviderInterface;
 use SixtyEightPublishers\ImageStorage\Bridge\Nette\Application\ImageServerPresenter;
@@ -196,6 +197,42 @@ final class ImageServerPresenterTest extends TestCase
                         ],
                     ],
                 ],
+            ],
+            'Cause of server error should be logged' => [
+                new ResponseException('Internal server error.', 500, $cause = new RuntimeException('Unable to create image "test/image.png".')),
+                [
+                    [
+                        'level' => LogLevel::ERROR,
+                        'message' => 'Unable to create image "test/image.png".',
+                        'context' => [
+                            'exception' => $cause,
+                        ],
+                    ],
+                ],
+            ],
+            'Unexpected service unavailable should be logged' => [
+                new ResponseException('Service unavailable.', 503, $cause503 = new RuntimeException('Timeout.')),
+                [
+                    [
+                        'level' => LogLevel::ERROR,
+                        'message' => 'Timeout.',
+                        'context' => [
+                            'exception' => $cause503,
+                        ],
+                    ],
+                ],
+            ],
+            'Repeated server error should not be logged' => [
+                new ResponseException('Internal server error.', 500, new RuntimeException('Failed recently.'), expected: true),
+                [],
+            ],
+            'Expected service unavailable should not be logged' => [
+                new ResponseException('Service unavailable.', 503, new RuntimeException('Timeout.'), expected: true, retryAfter: 5),
+                [],
+            ],
+            'Bad request should not be logged' => [
+                new ResponseException('Bad request.', 400, new RuntimeException('Invalid modifier.')),
+                [],
             ],
         ];
     }

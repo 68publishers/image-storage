@@ -32,7 +32,7 @@ final class LocalImageServerTest extends TestCase
         $config = $this->createConfig('', true);
         $response = (object) ['test' => true];
 
-        $server = new LocalImageServer($imageStorage, $this->expectErrorResponse($response, 'Request contains invalid signature.', 403));
+        $server = new LocalImageServer($imageStorage, $this->expectErrorResponse($response, 'Forbidden.', 403));
 
         $imageStorage->shouldReceive('getConfig')
             ->withNoArgs()
@@ -58,7 +58,7 @@ final class LocalImageServerTest extends TestCase
         $config = $this->createConfig('', true);
         $response = (object) ['test' => true];
 
-        $server = new LocalImageServer($imageStorage, $this->expectErrorResponse($response, 'Request contains invalid signature.', 403));
+        $server = new LocalImageServer($imageStorage, $this->expectErrorResponse($response, 'Forbidden.', 403));
 
         $imageStorage->shouldReceive('getConfig')
             ->withNoArgs()
@@ -84,7 +84,7 @@ final class LocalImageServerTest extends TestCase
         $config = $this->createConfig('', true);
         $response = (object) ['test' => true];
 
-        $server = new LocalImageServer($imageStorage, $this->expectErrorResponse($response, 'Request contains invalid signature.', 403));
+        $server = new LocalImageServer($imageStorage, $this->expectErrorResponse($response, 'Forbidden.', 403));
 
         $imageStorage->shouldReceive('getConfig')
             ->withNoArgs()
@@ -106,7 +106,7 @@ final class LocalImageServerTest extends TestCase
         $config = $this->createConfig('', false);
         $response = (object) ['test' => true];
 
-        $server = new LocalImageServer($imageStorage, $this->expectErrorResponse($response, 'Internal server error. Missing modifier in requested path.', 500));
+        $server = new LocalImageServer($imageStorage, $this->expectErrorResponse($response, 'Bad request.', 400));
 
         $imageStorage->shouldReceive('getConfig')
             ->withNoArgs()
@@ -127,7 +127,7 @@ final class LocalImageServerTest extends TestCase
         $pathInfo = Mockery::mock(PathInfoInterface::class);
         $response = (object) ['test' => true];
 
-        $server = new LocalImageServer($imageStorage, $this->expectErrorResponse($response, 'Internal server error. Missing file extension in requested path.', 500));
+        $server = new LocalImageServer($imageStorage, $this->expectErrorResponse($response, 'Bad request.', 400));
 
         $imageStorage->shouldReceive('getConfig')
             ->withNoArgs()
@@ -158,7 +158,7 @@ final class LocalImageServerTest extends TestCase
         $pathInfo = Mockery::mock(PathInfoInterface::class);
         $response = (object) ['test' => true];
 
-        $server = new LocalImageServer($imageStorage, $this->expectErrorResponse($response, 'Source file not found.', 404));
+        $server = new LocalImageServer($imageStorage, $this->expectErrorResponse($response, 'Not found.', 404));
 
         $imageStorage->shouldReceive('getConfig')
             ->withNoArgs()
@@ -346,7 +346,7 @@ final class LocalImageServerTest extends TestCase
         $pathInfo = Mockery::mock(PathInfoInterface::class);
         $response = (object) ['test' => true];
 
-        $server = new LocalImageServer($imageStorage, $this->expectErrorResponse($response, 'Internal server error. Missing file extension in requested path.', 500));
+        $server = new LocalImageServer($imageStorage, $this->expectErrorResponse($response, 'Bad request.', 400));
 
         $imageStorage->shouldReceive('getConfig')
             ->withNoArgs()

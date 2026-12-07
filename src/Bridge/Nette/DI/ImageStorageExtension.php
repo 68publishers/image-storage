@@ -31,12 +31,16 @@ use SixtyEightPublishers\ImageStorage\Bridge\Intervention\Image\ImageManager\Ima
 use SixtyEightPublishers\ImageStorage\Bridge\Nette\Application\ImageServerPresenter;
 use SixtyEightPublishers\ImageStorage\Bridge\Nette\Application\ImageServerRoute;
 use SixtyEightPublishers\ImageStorage\Bridge\Nette\DI\Config\ImageStorageConfig;
+use SixtyEightPublishers\ImageStorage\Bridge\Nette\DI\Config\ImagickLimitsConfig;
+use SixtyEightPublishers\ImageStorage\Bridge\Nette\DI\Config\LimitsConfig;
 use SixtyEightPublishers\ImageStorage\Bridge\Nette\DI\Config\PresetConfig;
+use SixtyEightPublishers\ImageStorage\Bridge\Nette\DI\Config\ServerConfig;
 use SixtyEightPublishers\ImageStorage\Bridge\Nette\DI\Config\StorageConfig;
 use SixtyEightPublishers\ImageStorage\Bridge\Nette\ImageServer\ResponseFactory;
 use SixtyEightPublishers\ImageStorage\Bridge\Symfony\Console\Configurator\CleanCommandConfigurator;
 use SixtyEightPublishers\ImageStorage\Cleaner\StorageCleaner;
 use SixtyEightPublishers\ImageStorage\Config\Config;
+use SixtyEightPublishers\ImageStorage\Config\ImageLimits;
 use SixtyEightPublishers\ImageStorage\Config\NoImageConfig;
 use SixtyEightPublishers\ImageStorage\Config\NoImageConfigInterface;
 use SixtyEightPublishers\ImageStorage\Filesystem\Filesystem;
@@ -106,10 +110,28 @@ final class ImageStorageExtension extends CompilerExtension implements FileStora
 
     public function getConfigSchema(): Schema
     {
+        # int or string (e.g. from an ENV variable), validated by ImageLimits and LocalImageServerFactory at runtime;
+        # null or an empty string = the default there (an ENV variable can be left empty)
+        $number = static fn (): Schema => Expect::anyOf(Expect::int(), Expect::string(), Expect::type(Statement::class))
+            ->nullable()
+            ->dynamic();
+
         return Expect::structure([
             'driver' => Expect::anyOf(Statement::class, self::DRIVER_GD, self::DRIVER_IMAGICK, self::DRIVER_68PUBLISHERS_IMAGICK)
                 ->default(self::DRIVER_GD)
                 ->dynamic(),
+            # global, ImageMagick resource limits are global for the process
+            'limits' => Expect::structure([
+                'max_width' => $number(),
+                'max_height' => $number(),
+                'max_frames' => $number(),
+                'max_pixels' => $number(),
+                'imagick' => Expect::structure([
+                    'memory' => $number(),
+                    'disk' => $number(),
+                    'time' => $number(),
+                ])->castTo(ImagickLimitsConfig::class),
+            ])->castTo(LimitsConfig::class),
             'storages' => Expect::arrayOf(
                 Expect::structure([
                     'source_filesystem' => Expect::structure([
@@ -124,8 +146,19 @@ final class ImageStorageExtension extends CompilerExtension implements FileStora
                         ]),
                     ])->castTo(FilesystemConfig::class),
 
-                    'server' => Expect::anyOf(self::IMAGE_SERVER_LOCAL, self::IMAGE_SERVER_EXTERNAL)
-                        ->default(self::IMAGE_SERVER_LOCAL),
+                    'server' => Expect::structure([
+                        'type' => Expect::anyOf(self::IMAGE_SERVER_LOCAL, self::IMAGE_SERVER_EXTERNAL)
+                            ->default(self::IMAGE_SERVER_LOCAL),
+                        'failed_variant_ttl' => $number(),
+                        'lock_wait' => $number(),
+                        'lock_factory' => Expect::anyOf(Expect::string(), Expect::type(Statement::class))->nullable(),
+                    ])->before(static fn (mixed $server): mixed => is_string($server) ? ['type' => $server] : $server) # the short form "server: local"
+                        ->castTo(ServerConfig::class)
+                        ->assert(
+                            handler: static fn (ServerConfig $server): bool => self::IMAGE_SERVER_LOCAL === $server->type
+                                || (null === $server->failed_variant_ttl && null === $server->lock_wait && null === $server->lock_factory),
+                            description: 'The options failed_variant_ttl, lock_wait and lock_factory apply to the local image server only.',
+                        ),
                     'route' => Expect::bool(false),
 
                     'no_image' => Expect::arrayOf('string', 'string')
@@ -204,11 +237,26 @@ final class ImageStorageExtension extends CompilerExtension implements FileStora
         $config = $this->getConfig();
         assert($config instanceof ImageStorageConfig);
 
+        # Limits, global because Imagick resource limits are global for the process; autowired into applicators (Resize)
+        $builder->addDefinition($this->prefix('limits'))
+            ->setType(ImageLimits::class)
+            ->setFactory(ImageLimits::class, [
+                'maxWidth' => $config->limits->max_width,
+                'maxHeight' => $config->limits->max_height,
+                'maxFrames' => $config->limits->max_frames,
+                'maxPixels' => $config->limits->max_pixels,
+                'imagickMemory' => $config->limits->imagick->memory,
+                'imagickDisk' => $config->limits->imagick->disk,
+                'imagickTime' => $config->limits->imagick->time,
+            ]);
+
         # Image manager
         $builder->addDefinition($this->prefix('image_manager_factory'))
             ->setAutowired(false)
             ->setType(ImageManagerFactoryInterface::class)
-            ->setFactory(ImageManagerFactory::class);
+            ->setFactory(ImageManagerFactory::class, [
+                new Reference($this->prefix('limits')),
+            ]);
 
         $builder->addDefinition($this->prefix('image_manager'))
             ->setType(ImageManager::class)
@@ -387,6 +435,7 @@ final class ImageStorageExtension extends CompilerExtension implements FileStora
                 new Reference($this->prefix('image_manager')),
                 new Reference($this->prefix('modifier_facade.' . $name)),
                 new Reference($this->prefix('config.' . $name)),
+                new Reference($this->prefix('limits')),
             ])
             ->setAutowired(false);
 
@@ -460,7 +509,7 @@ final class ImageStorageExtension extends CompilerExtension implements FileStora
             ->setType(ImageServerFactoryInterface::class)
             ->setAutowired(false);
 
-        switch ($imageStorageConfig->server) {
+        switch ($imageStorageConfig->server->type) {
             case self::IMAGE_SERVER_LOCAL:
                 if ($imageStorageConfig->route && '' === ($config->config[ConfigInterface::BASE_PATH] ?? '')) {
                     throw new RuntimeException(sprintf(
@@ -476,7 +525,12 @@ final class ImageStorageExtension extends CompilerExtension implements FileStora
                 }
 
                 $imageServerDefinition->setFactory(LocalImageServerFactory::class, [
-                    new Reference($this->prefix('image_server_response_factory')),
+                    'responseFactory' => new Reference($this->prefix('image_server_response_factory')),
+                    'failedVariantTtl' => $imageStorageConfig->server->failed_variant_ttl,
+                    'lockFactory' => $imageStorageConfig->server->lock_factory,
+                    'lockWait' => $imageStorageConfig->server->lock_wait,
+                    # the lock expires after the time a generation can take
+                    'maxGenerationTime' => new Statement([new Reference($this->prefix('limits')), '$imagickTime']),
                 ]);
 
                 break;

@@ -209,6 +209,7 @@ final class ImagePersisterTest extends TestCase
         ], [
             'path/w:100/image.png' => '... image content ...',
             'path/w:100,pd:2/image.png' => '... image content ...',
+            'path/w:1/image.png.failed' => '400',
         ]);
         $persister = new ImagePersister($filesystem);
 
@@ -246,6 +247,7 @@ final class ImagePersisterTest extends TestCase
         Assert::same('... new image content ...', $filesystem->read('source://path/image'));
         Assert::false($filesystem->fileExists('cache://path/w:100/image.png'));
         Assert::false($filesystem->fileExists('cache://path/w:100,pd:2/image.png'));
+        Assert::false($filesystem->fileExists('cache://path/w:1/image.png.failed'));
     }
 
     public function testTempFileShouldBeUnlinkedAfterSave(): void
@@ -577,6 +579,10 @@ final class ImagePersisterTest extends TestCase
             'path/w:100,h:200/image.png' => '... image content ...',
             'path/w:50,h:100/image.png' => '... image content ...',
             'path/w:50,h:100/image2.png' => '... image content ...',
+            # markers of variants that failed
+            'path/w:1/image.png.failed' => '400',
+            'path/w:1/image2.png.failed' => '400',
+            'path/w:1/image.png.failed.bak' => '...',
         ]);
         $persister = new ImagePersister($filesystem);
 
@@ -603,9 +609,12 @@ final class ImagePersisterTest extends TestCase
         Assert::false($filesystem->fileExists('source://path/image'));
         Assert::false($filesystem->fileExists('cache://path/w:100,h:200/image.png'));
         Assert::false($filesystem->fileExists('cache://path/w:50,h:100/image.png'));
+        Assert::false($filesystem->fileExists('cache://path/w:1/image.png.failed'));
 
         Assert::true($filesystem->fileExists('source://path/image2'));
         Assert::true($filesystem->fileExists('cache://path/w:50,h:100/image2.png'));
+        Assert::true($filesystem->fileExists('cache://path/w:1/image2.png.failed'));
+        Assert::true($filesystem->fileExists('cache://path/w:1/image.png.failed.bak'));
     }
 
     public function testSourceImageAndAllCachedImagesWithoutNamespaceShouldBeDeleted(): void

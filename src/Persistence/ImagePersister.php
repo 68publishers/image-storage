@@ -94,8 +94,9 @@ final class ImagePersister implements ImagePersisterInterface
         # delete all modifications
         try {
             $contents = $this->filesystemOperator->listContents(self::FILESYSTEM_PREFIX_CACHE . $pathInfo->getNamespace(), FilesystemReader::LIST_DEEP)->toArray();
+            # variants and markers of variants that failed (see LocalImageServer)
             $regex = sprintf(
-                '/^%s%s%s[^\/]+\/%s\.[a-zA-Z]+$/',
+                '/^%s%s%s[^\/]+\/%s\.[a-zA-Z]+(?:\.failed)?$/',
                 preg_quote(self::FILESYSTEM_PREFIX_CACHE, '/'),
                 preg_quote($pathInfo->getNamespace(), '/'),
                 '' !== $pathInfo->getNamespace() ? '\/' : '',

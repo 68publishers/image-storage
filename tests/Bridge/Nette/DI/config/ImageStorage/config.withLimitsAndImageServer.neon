@@ -1,0 +1,58 @@
+extensions:
+	file_storage: SixtyEightPublishers\FileStorage\Bridge\Nette\DI\FileStorageExtension(%cwd%)
+	image_storage: SixtyEightPublishers\ImageStorage\Bridge\Nette\DI\ImageStorageExtension
+
+file_storage:
+	storages:
+		images:
+			config:
+				base_path: images
+			filesystem:
+				adapter: League\Flysystem\InMemory\InMemoryFilesystemAdapter
+		thumbnails:
+			config:
+				base_path: thumbnails
+			filesystem:
+				adapter: League\Flysystem\InMemory\InMemoryFilesystemAdapter
+		external:
+			config:
+				host: https://cdn.example.com
+			filesystem:
+				adapter: League\Flysystem\InMemory\InMemoryFilesystemAdapter
+
+services:
+	lock_factory: Symfony\Component\Lock\LockFactory(Symfony\Component\Lock\Store\InMemoryStore())
+
+image_storage:
+	driver: imagick
+	limits:
+		# strings evaluated at runtime, the same as ::env() values
+		max_width: ::strval(1000)
+		max_height: '2000'
+		max_frames: 10
+		max_pixels: ::strval(3000)
+		imagick:
+			memory: ::strval(64MiB)
+			disk: 128M
+			time: '5'
+	storages:
+		images:
+			source_filesystem:
+				adapter: League\Flysystem\InMemory\InMemoryFilesystemAdapter
+			server:
+				type: local
+				failed_variant_ttl: ::strval(60)
+				lock_wait: '2'
+				lock_factory: @lock_factory
+		thumbnails:
+			source_filesystem:
+				adapter: League\Flysystem\InMemory\InMemoryFilesystemAdapter
+			server:
+				# e.g. ENV variables left empty = the defaults
+				failed_variant_ttl: ::strval('')
+				lock_wait: 7
+		external:
+			source_filesystem:
+				adapter: League\Flysystem\InMemory\InMemoryFilesystemAdapter
+			server:
+				type: external

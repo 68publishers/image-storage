@@ -35,12 +35,14 @@
 		"psr/log": "^2.0 || ^3.0",
 		"roave/security-advisories": "dev-latest",
 		"symfony/console": "^5.4.21 || ^6.4 || ^7.0 || ^8.0",
+		"symfony/lock": "^5.4 || ^6.4 || ^7.0 || ^8.0",
 		"yosymfony/toml": "^1.0.4"
 	},
 	"suggest": {
 		"nette/di": "For an integration with Nette Framework.",
 		"latte/latte": "For usage with Latte templates.",
 		"symfony/console": "If you want to use a console commands.",
+		"symfony/lock": "If you want to generate each image variant only once at a time.",
 		"league/flysystem-aws-s3-v3": "For generation of SAM configuration files when you're using AWS S3 and 68publishers/image-storage-lambda.",
 		"yosymfony/toml": "For generation of SAM configuration files when you're using AWS S3 and 68publishers/image-storage-lambda."
 	},

@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.1.0] - 2026-12-08
+
+No BC breaks in the API or the configuration, the new features are off unless configured. See [Upgrade from 2.0](README.md#from-20-to-21) for the changed behaviour of the image server.
+
+### Added
+
+- Image limits (the option `limits`, every limit is optional and not set by default, an empty value means "not set"): the width, height, number of frames and frames × width × height of a source image are checked from its header (and with the `imagick` drivers and `max_frames` set from the size of each frame) before it is decoded, an image over a limit throws `ImageLimitExceededException` (extends `FilesystemException`). With the `imagick` drivers the configured limits and the options `limits.imagick` (memory, disk, time) are also set as ImageMagick resource limits, the disk limit is derived from `limits.max_pixels` (64 B per pixel) if only `max_pixels` is set.
+- The `Resize` applicator checks the computed size of a variant against `limits.max_width`, `limits.max_height` and frames × width × height against `limits.max_pixels` (if set) for all drivers (GD included) before resizing and throws `ImageLimitExceededException`. It has a new optional constructor parameter `?ImageLimits $limits`, the service with the limits is autowired.
+- The option `storages.<name>.server` accepts a structure `{type, failed_variant_ttl, lock_wait, lock_factory}` (typed config classes `ServerConfig`, `LimitsConfig`, `ImagickLimitsConfig`), the short form `server: local|external` works as before. The other options apply to the local image server only.
+- The local image server can remember a variant that failed because of invalid input or an undecodable source (not exhausted ImageMagick resources or an incomplete read of the source) (the option `server.failed_variant_ttl`, disabled by default): a marker file `<variant>.failed` in the cache filesystem, the variant is not generated again until the time expires. The markers are deleted with the variants (also by `ImagePersister::delete()`).
+- An optional lock for generating a variant (the options `server.lock_factory` and `server.lock_wait`, `symfony/lock` ^5.4 || ^6.4 || ^7.0 || ^8.0): concurrent requests for the same variant wait for it (5 s by default), then the status 503 with `Retry-After` (at least 1 s) is returned. The lock expires after the ImageMagick time limit (30 s if not set) + 10 s. An unavailable lock store does not break the image server.
+- `ResponseException::isExpected()` (an error repeated from the marker of a failed variant or a timeout while waiting for a locked variant, `ImageServerPresenter` does not log it) and `ResponseException::getRetryAfter()` (sent as the `Retry-After` header by `ErrorResponse`).
+- `ImageManagerFactory`, `ResourceFactory`, `LocalImageServer`, `LocalImageServerFactory` and `ResponseException` have new optional constructor parameters.
+- `DriverProxy::getDriver()` returns the wrapped driver.
+
+### Changed
+
+- Generic error responses of the local image server: the body contains a generic message by the status only (`Bad request.`, `Forbidden.`, `Not found.`, `Internal server error.`, `Service unavailable.`), the original exception is the previous exception (logged by `ImageServerPresenter` for server errors).
+- `ErrorResponse` is sent as JSON with `Content-Type: application/json; charset=utf-8` and `X-Content-Type-Options: nosniff`.
+- Invalid modifiers in the URL (including `w`/`h` smaller than 1) and images over the limits return the status 400 instead of 500.
+- A computed width or height of a variant smaller than 1 px is 1 px for all fits (before only the Imagick `stretch` fit worked, the others failed with a division by zero).
+- `ImageServerPresenter` logs the original (previous) exception of server errors, expected errors (`ResponseException::isExpected()`) are not logged. The bodies of 403 and 404 responses are generic too.
+- With the image limits set, `createResourceFromFile()` rejects a string that is neither a local file nor a URL, and `createResourceFromPsrStream()` decodes the checked file at the stream's `uri`.
+- `ImageResponse` removes the `Set-Cookie` header, the response is public and cacheable.
+- `ResourceFactory::createResource()` compares the bytes copied from the source filesystem with its `fileSize()` (one more metadata request) and throws `FilesystemException` for an incomplete copy. If the size is not available the check is skipped; a Flysystem adapter whose reported size differs from the content it returns (e.g. a transparently decompressing adapter) makes every source fail.
+
+### Fixed
+
+- The temporary file of a source that can not be decoded (or is over the limits) is deleted.
+
 ## [2.0.0] - 2026-10-28
 
 ### Changed
@@ -391,7 +421,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - First release (Nette `^2.4`).
 
-[Unreleased]: https://github.com/68publishers/image-storage/compare/v2.0.0...HEAD
+[Unreleased]: https://github.com/68publishers/image-storage/compare/v2.1.0...HEAD
+[2.1.0]: https://github.com/68publishers/image-storage/compare/v2.0.0...v2.1.0
 [2.0.0]: https://github.com/68publishers/image-storage/compare/v1.8.2...v2.0.0
 [1.8.2]: https://github.com/68publishers/image-storage/compare/v1.8.1...v1.8.2
 [1.8.1]: https://github.com/68publishers/image-storage/compare/v1.8.0...v1.8.1

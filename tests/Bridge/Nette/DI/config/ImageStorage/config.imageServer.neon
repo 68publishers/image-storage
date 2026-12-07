@@ -1,0 +1,33 @@
+extensions:
+	file_storage: SixtyEightPublishers\FileStorage\Bridge\Nette\DI\FileStorageExtension(%cwd%)
+	image_storage: SixtyEightPublishers\ImageStorage\Bridge\Nette\DI\ImageStorageExtension
+
+file_storage:
+	storages:
+		images:
+			config:
+				base_path: images
+			filesystem:
+				adapter: League\Flysystem\InMemory\InMemoryFilesystemAdapter
+
+image_storage:
+	driver: imagick
+	# the limits recommended in README
+	limits:
+		max_width: 5000
+		max_height: 5000
+		max_frames: 100
+		max_pixels: 50000000
+		imagick:
+			memory: 256MiB
+			time: 30
+	storages:
+		images:
+			source_filesystem:
+				adapter: League\Flysystem\InMemory\InMemoryFilesystemAdapter
+			server:
+				failed_variant_ttl: 3600
+
+services:
+	# not used unless the option server.lock_factory is set
+	- Symfony\Component\Lock\LockFactory(Symfony\Component\Lock\Store\InMemoryStore())

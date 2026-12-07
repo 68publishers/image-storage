@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace SixtyEightPublishers\ImageStorage\Resource;
 
+use Imagick;
+use ImagickException;
 use Intervention\Image\Exception\ImageException;
 use Intervention\Image\Image;
 use Intervention\Image\ImageManager;
@@ -18,10 +20,20 @@ use SixtyEightPublishers\FileStorage\Exception\FilesystemException;
 use SixtyEightPublishers\FileStorage\PathInfoInterface;
 use SixtyEightPublishers\FileStorage\Resource\ResourceFactoryInterface;
 use SixtyEightPublishers\FileStorage\Resource\ResourceInterface;
+use SixtyEightPublishers\ImageStorage\Bridge\Intervention\Image\DriverDetector;
+use SixtyEightPublishers\ImageStorage\Bridge\Intervention\Image\ImagickErrors;
 use SixtyEightPublishers\ImageStorage\Config\Config;
+use SixtyEightPublishers\ImageStorage\Config\ImageLimits;
+use SixtyEightPublishers\ImageStorage\Exception\ImageLimitExceededException;
 use SixtyEightPublishers\ImageStorage\Modifier\Facade\ModifierFacadeInterface;
 use SixtyEightPublishers\ImageStorage\PathInfoInterface as ImagePathInfoInterface;
 use SixtyEightPublishers\ImageStorage\Persistence\ImagePersisterInterface;
+use Throwable;
+use function array_column;
+use function array_map;
+use function array_sum;
+use function constant;
+use function defined;
 use function error_clear_last;
 use function error_get_last;
 use function fclose;
@@ -30,14 +42,17 @@ use function filter_var;
 use function fopen;
 use function fwrite;
 use function get_debug_type;
+use function getimagesize;
 use function implode;
 use function is_file;
 use function is_string;
+use function max;
 use function parse_url;
 use function sprintf;
 use function stream_context_create;
 use function sys_get_temp_dir;
 use function tempnam;
+use function unlink;
 
 final class ResourceFactory implements ResourceFactoryInterface
 {
@@ -46,6 +61,7 @@ final class ResourceFactory implements ResourceFactoryInterface
         private readonly ImageManager $imageManager,
         private readonly ModifierFacadeInterface $modifierFacade,
         private readonly ConfigInterface $config,
+        private readonly ?ImageLimits $limits = null,
     ) {}
 
     /**
@@ -77,21 +93,35 @@ final class ResourceFactory implements ResourceFactoryInterface
             throw new FilesystemException($e->getMessage(), 0, $e);
         }
 
+        # an interrupted read of a remote source must not look like an undecodable image
+        try {
+            $expectedSize = $this->filesystemReader->fileSize($filesystemPath);
+        } catch (LeagueFilesystemException) {
+            $expectedSize = null;
+        }
+
         return $this->createTmpFileResource(
             pathInfo: $pathInfo,
             location: $path,
             source: $source,
+            expectedSize: $expectedSize,
         );
     }
 
     public function createResourceFromFile(PathInfoInterface $pathInfo, string $filename): ResourceInterface
     {
+        # the limits are checked in a local file, a data URI or the content itself can not be checked
+        if ($this->hasLimits() && !filter_var($filename, FILTER_VALIDATE_URL) && !@is_file($filename)) {
+            throw new FilesystemException('Unable to create image from a string that is neither a local file nor a URL when the image limits are set.');
+        }
+
         if (!filter_var($filename, FILTER_VALIDATE_URL)) {
             return new ImageResource(
                 pathInfo: $pathInfo,
                 image: $this->makeImage(
                     source: $filename,
                     location: $filename,
+                    filename: $filename,
                 ),
                 localFilename: $filename,
                 modifierFacade: $this->modifierFacade,
@@ -172,8 +202,10 @@ final class ResourceFactory implements ResourceFactoryInterface
             return new ImageResource(
                 pathInfo: $pathInfo,
                 image: $this->makeImage(
-                    source: $stream,
+                    # the checked file is decoded, a decorated stream could contain other bytes
+                    source: $this->hasLimits() ? $uri : $stream,
                     location: $uri,
+                    filename: $uri,
                 ),
                 localFilename: $uri,
                 modifierFacade: $this->modifierFacade,
@@ -185,15 +217,19 @@ final class ResourceFactory implements ResourceFactoryInterface
             pathInfo: $pathInfo,
             location: get_debug_type($stream),
             source: $stream,
+            expectedSize: $stream->getSize(),
         );
     }
 
     /**
+     * @param int|null $expectedSize bytes of the source if known
+     *
      * @throws FilesystemException
      */
-    private function createTmpFileResource(PathInfoInterface $pathInfo, string $location, mixed $source): TmpFileImageResource
+    private function createTmpFileResource(PathInfoInterface $pathInfo, string $location, mixed $source, ?int $expectedSize = null): TmpFileImageResource
     {
         $tmpFilename = (string) tempnam(sys_get_temp_dir(), '68Publishers_ImageStorage');
+        $writtenSize = 0;
 
         if ($source instanceof StreamInterface) {
             $tmpStream = @fopen($tmpFilename, 'wb');
@@ -215,7 +251,7 @@ final class ResourceFactory implements ResourceFactoryInterface
                         break;
                     }
 
-                    fwrite($tmpStream, $chunk);
+                    $writtenSize += (int) fwrite($tmpStream, $chunk);
                 }
             } catch (RuntimeException $e) {
                 throw new FilesystemException(
@@ -229,7 +265,7 @@ final class ResourceFactory implements ResourceFactoryInterface
             } finally {
                 fclose($tmpStream);
             }
-        } elseif (false === file_put_contents($tmpFilename, $source)) {
+        } elseif (false === ($writtenSize = file_put_contents($tmpFilename, $source))) {
             throw new FilesystemException(
                 message: sprintf(
                     'Unable to write tmp file for "%s".',
@@ -238,12 +274,33 @@ final class ResourceFactory implements ResourceFactoryInterface
             );
         }
 
-        return new TmpFileImageResource(
-            pathInfo: $pathInfo,
-            image: $this->makeImage(
+        if (null !== $expectedSize && $writtenSize !== $expectedSize) {
+            @unlink($tmpFilename);
+
+            throw new FilesystemException(sprintf(
+                'Unable to read the whole file "%s", %d of %d B read.',
+                $location,
+                $writtenSize,
+                $expectedSize,
+            ));
+        }
+
+        try {
+            $image = $this->makeImage(
                 source: $tmpFilename,
                 location: $location,
-            ),
+                filename: $tmpFilename,
+            );
+        } catch (Throwable $e) {
+            # the resource would delete it, but there is none
+            @unlink($tmpFilename);
+
+            throw $e;
+        }
+
+        return new TmpFileImageResource(
+            pathInfo: $pathInfo,
+            image: $image,
             modifierFacade: $this->modifierFacade,
             encodeQuality: (int) ($this->config[Config::ENCODE_QUALITY] ?? 90),
             tmpFile: new TmpFile($tmpFilename),
@@ -251,10 +308,14 @@ final class ResourceFactory implements ResourceFactoryInterface
     }
 
     /**
+     * @param string $filename local file with the content of the source
+     *
      * @throws FilesystemException
      */
-    private function makeImage(mixed $source, string $location): Image
+    private function makeImage(mixed $source, string $location, string $filename): Image
     {
+        $this->assertLimits($filename, $location);
+
         try {
             return $this->imageManager->make($source);
         } catch (ImageException $e) {
@@ -267,5 +328,167 @@ final class ResourceFactory implements ResourceFactoryInterface
                 previous: $e,
             );
         }
+    }
+
+    private function hasLimits(): bool
+    {
+        $limits = $this->limits;
+
+        return null !== $limits && (null !== $limits->maxWidth || null !== $limits->maxHeight || null !== $limits->maxFrames || null !== $limits->maxPixels);
+    }
+
+    /**
+     * Reads only the header (and frame headers), a decoded image could exhaust the memory before any limit applies.
+     *
+     * @throws ImageLimitExceededException
+     */
+    private function assertLimits(string $filename, string $location): void
+    {
+        $limits = $this->limits;
+
+        # each limit is optional, nothing to check without them (the same as without limits)
+        if (null === $limits || !$this->hasLimits() || !@is_file($filename)) {
+            return;
+        }
+
+        $size = @getimagesize($filename);
+
+        # not an image known to PHP, the decoder reports it
+        if (false === $size) {
+            return;
+        }
+
+        [$width, $height] = $size;
+        $frames = 1;
+        $pixels = $width * $height;
+
+        # GD decodes the first frame only, ImageMagick all frames, each in its own size (can be bigger than the GIF screen)
+        if ((new DriverDetector())->isImagick($this->imageManager)) {
+            $ping = $this->pingFrames($filename, $location, $limits);
+
+            if (null !== $ping) {
+                [$frames, $frameSizes] = $ping;
+                # frames are coalesced into the screen size
+                $pixels = $frames * $size[0] * $size[1];
+
+                if (null !== $frameSizes) {
+                    $width = max($width, ...array_column($frameSizes, 0));
+                    $height = max($height, ...array_column($frameSizes, 1));
+                    $pixels = max($pixels, array_sum(array_map(static fn (array $frameSize): float => (float) $frameSize[0] * $frameSize[1], $frameSizes)));
+                }
+            }
+        }
+
+        if (null !== $limits->maxWidth && $width > $limits->maxWidth) {
+            throw new ImageLimitExceededException($location, ImageLimitExceededException::LIMIT_WIDTH, $width, $limits->maxWidth);
+        }
+
+        if (null !== $limits->maxHeight && $height > $limits->maxHeight) {
+            throw new ImageLimitExceededException($location, ImageLimitExceededException::LIMIT_HEIGHT, $height, $limits->maxHeight);
+        }
+
+        if (null !== $limits->maxFrames && $frames > $limits->maxFrames) {
+            throw new ImageLimitExceededException($location, ImageLimitExceededException::LIMIT_FRAMES, $frames, $limits->maxFrames);
+        }
+
+        if (null !== $limits->maxPixels && $pixels > $limits->maxPixels) {
+            throw new ImageLimitExceededException($location, ImageLimitExceededException::LIMIT_PIXELS, $pixels, $limits->maxPixels);
+        }
+    }
+
+    /**
+     * Pinging reads the headers of all frames, no pixels. The width, height and area resource limits of the process would fail it
+     * before the size is known, so they are lifted for the ping and restored.
+     *
+     * Reading the size of each frame costs time growing with the square of the number of frames (each frame is looked up in the list),
+     * so the sizes are read only if the number of frames is limited by max_frames (the list length is limited for the ping too).
+     *
+     * @return array{int, non-empty-list<array{int, int}>|null}|null the number of frames and the width and height of each frame,
+     *                                                               null if ImageMagick can not read the file (the decoder reports it)
+     *
+     * @throws ImageLimitExceededException
+     */
+    private function pingFrames(string $filename, string $location, ImageLimits $limits): ?array
+    {
+        $handle = @fopen($filename, 'rb');
+
+        if (false === $handle) {
+            return null;
+        }
+
+        $resourceLimits = [Imagick::RESOURCETYPE_AREA => PHP_INT_MAX];
+
+        foreach (['RESOURCETYPE_WIDTH', 'RESOURCETYPE_HEIGHT'] as $constant) {
+            if (defined(Imagick::class . '::' . $constant)) {
+                $resourceLimits[constant(Imagick::class . '::' . $constant)] = PHP_INT_MAX;
+            }
+        }
+
+        $maxFrames = $limits->maxFrames;
+
+        if (null !== $maxFrames && defined(Imagick::class . '::RESOURCETYPE_LISTLENGTH')) {
+            $resourceLimits[Imagick::RESOURCETYPE_LISTLENGTH] = $maxFrames + 1;
+        }
+
+        $savedLimits = [];
+
+        foreach ($resourceLimits as $type => $limit) {
+            $savedLimits[$type] = Imagick::getResourceLimit($type);
+            Imagick::setResourceLimit($type, $limit);
+        }
+
+        $imagick = new Imagick();
+
+        try {
+            # a file handle, so ImageMagick does not interpret a format prefix or a frame suffix in the filename
+            $imagick->pingImageFile($handle);
+            $frames = $imagick->getNumberImages();
+
+            if (0 >= $frames) {
+                return null;
+            }
+
+            # also without the list length limit (an older ImageMagick), the frames over the limit are not read
+            if (null === $maxFrames || $frames > $maxFrames) {
+                return [$frames, null];
+            }
+
+            $frameSizes = [];
+
+            foreach ($imagick as $frame) {
+                $frameSizes[] = [$frame->getImageWidth(), $frame->getImageHeight()];
+            }
+
+            return [$frames, [] !== $frameSizes ? $frameSizes : null];
+        } catch (ImagickException $e) {
+            $imagickErrors = new ImagickErrors();
+
+            if (null !== $maxFrames && $imagickErrors->isListLengthExceeded($e)) {
+                # the exact number is not known, at least one frame more than allowed
+                throw new ImageLimitExceededException($location, ImageLimitExceededException::LIMIT_FRAMES, $maxFrames + 1, $maxFrames);
+            }
+
+            # e.g. the time limit, the decoder would fail the same way; not an image error
+            if ($imagickErrors->isResourceError($e)) {
+                throw new FilesystemException(sprintf('Unable to read the image "%s". %s', $location, $e->getMessage()), 0, $e);
+            }
+
+            return null;
+        } finally {
+            $imagick->clear();
+            fclose($handle);
+
+            foreach ($savedLimits as $type => $limit) {
+                Imagick::setResourceLimit($type, $this->toResourceLimit($limit));
+            }
+        }
+    }
+
+    /**
+     * An unlimited resource is reported as a float of 2^63, more than PHP_INT_MAX (a cast to int would overflow).
+     */
+    private function toResourceLimit(int|float $limit): int
+    {
+        return $limit >= PHP_INT_MAX ? PHP_INT_MAX : (int) $limit;
     }
 }

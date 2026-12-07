@@ -1,0 +1,95 @@
+<?php
+
+declare(strict_types=1);
+
+namespace SixtyEightPublishers\ImageStorage\Tests\Fixtures;
+
+use Imagick;
+use function array_map;
+use function crc32;
+use function pack;
+use function str_repeat;
+use function substr;
+
+/**
+ * Small test images generated in the tests, so no big binaries are committed.
+ */
+final class TestImages
+{
+    /**
+     * A GIF with a single 1×1 frame on a logical screen of the given size (decoders allocate the whole screen).
+     */
+    public function gifWithLogicalScreen(int $width, int $height): string
+    {
+        return 'GIF89a' . pack('vv', $width, $height) . "\x00\x00\x00" . $this->gifFrame() . "\x3B";
+    }
+
+    public function animatedGif(int $frames, int $width = 1, int $height = 1): string
+    {
+        # a global color table with 2 colors
+        return 'GIF89a' . pack('vv', $width, $height) . "\x80\x00\x00" . "\x00\x00\x00\xFF\xFF\xFF"
+            . str_repeat("\x21\xF9\x04\x00\x00\x00\x00\x00" . $this->gifFrame(), $frames)
+            . "\x3B";
+    }
+
+    /**
+     * Only the signature and the IHDR chunk, enough for getimagesize().
+     */
+    public function pngHeader(int $width, int $height): string
+    {
+        $ihdr = 'IHDR' . pack('NNCCCCC', $width, $height, 8, 6, 0, 0, 0);
+
+        return "\x89PNG\r\n\x1A\n" . pack('N', 13) . $ihdr . pack('N', crc32($ihdr));
+    }
+
+    /**
+     * A GIF whose logical screen (read by getimagesize()) is smaller than its frames (decoded by ImageMagick in their own size).
+     */
+    public function gifWithFramesBiggerThanScreen(int $frames, int $frameWidth, int $frameHeight): string
+    {
+        # the ImageMagick resource limits of the process could be lower
+        $resourceTypes = [Imagick::RESOURCETYPE_WIDTH, Imagick::RESOURCETYPE_HEIGHT, Imagick::RESOURCETYPE_AREA, Imagick::RESOURCETYPE_LISTLENGTH];
+        $savedLimits = array_map(static fn (int $type): float|int => Imagick::getResourceLimit($type), $resourceTypes);
+
+        foreach ($resourceTypes as $type) {
+            Imagick::setResourceLimit($type, PHP_INT_MAX);
+        }
+
+        try {
+            $gif = new Imagick();
+
+            for ($i = 0; $i < $frames; $i++) {
+                $frame = new Imagick();
+                $frame->newImage($frameWidth, $frameHeight, 'white', 'gif');
+                $gif->addImage($frame);
+            }
+
+            $content = $gif->getImagesBlob();
+        } finally {
+            foreach ($resourceTypes as $i => $type) {
+                # an unlimited resource is reported as a float of 2^63, a cast to int would overflow
+                Imagick::setResourceLimit($type, $savedLimits[$i] >= PHP_INT_MAX ? PHP_INT_MAX : (int) $savedLimits[$i]);
+            }
+        }
+
+        # the logical screen descriptor follows the 6 B signature
+        return substr($content, 0, 6) . pack('vv', 1, 1) . substr($content, 10);
+    }
+
+    /**
+     * Only the header and the first IFD with the width and height, enough for getimagesize().
+     */
+    public function tiffHeader(int $width, int $height): string
+    {
+        return "II*\x00" . pack('V', 8) . pack('v', 2)
+            . pack('vvVV', 256, 4, 1, $width)
+            . pack('vvVV', 257, 4, 1, $height)
+            . pack('V', 0);
+    }
+
+    private function gifFrame(): string
+    {
+        # an image descriptor of a 1×1 frame and its LZW data
+        return "\x2C" . pack('vvvv', 0, 0, 1, 1) . "\x00" . "\x02\x02\x44\x01\x00";
+    }
+}

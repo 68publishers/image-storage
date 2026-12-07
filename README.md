@@ -23,6 +23,22 @@ Requirements: PHP `^8.3`, [68publishers/file-storage](https://github.com/68publi
 
 ## Upgrade
 
+### From 2.0 to 2.1
+
+There are no BC breaks in the API or the configuration. The new [image limits](#image-limits), [markers of failed variants and the lock](#failed-variants-and-concurrent-requests) are off unless configured.
+The behaviour of the local image server changed:
+
+- Error responses contain a generic message by the status only (`Bad request.`, `Forbidden.`, `Not found.`, `Internal server error.`, `Service unavailable.`), the original exception is the previous exception of `ResponseException`.
+- Error responses are JSON (`Content-Type: application/json; charset=utf-8`) with `X-Content-Type-Options: nosniff`.
+- The bodies of 403 and 404 responses changed too (e.g. `Source file not found.` and the text of the signature error are `Not found.` and `Forbidden.` now).
+- Invalid input (invalid modifiers in the URL, `w`/`h` smaller than 1, images over the limits) returns the status 400 instead of 500.
+- A computed width or height smaller than 1 px (e.g. `w:1` of a wide image) is 1 px for all fits. Before, only the Imagick `stretch` fit worked, the other fits failed with 500.
+- `ImageServerPresenter` logs server errors (5xx) with the original (previous) exception instead of `ResponseException`, an expected 503 (a variant locked by another request) and errors repeated from a marker of a failed variant are not logged.
+- Error responses can contain the `Retry-After` header (503).
+- Image responses never contain the `Set-Cookie` header.
+- `ImagePersister::delete()` deletes also the markers of failed variants (`<variant>.failed`) of the source.
+- `symfony/lock` is an optional dependency (`suggest`) for the lock of variants, the versions `^5.4 || ^6.4 || ^7.0 || ^8.0` are supported.
+
 ### From 1.x to 2.0
 
 - The minimal PHP version is 8.3.
@@ -93,7 +109,7 @@ extensions:
             source_filesystem:
                 adapter: League\Flysystem\Local\LocalFilesystemAdapter(%appDir%/../private-data/images)
                 config: [] # an optional config for source filesystem adapter
-            server: local # "local" or "external", the default is "local"
+            server: local # the short form of "server: {type: local}", "local" or "external", the default is "local"
             route: yes # registers automatically ImageServer presenter into your Router. The option can be applied only if the "server" option is set to "local" and the option "base_path" is set in the FileStorage config
             no_image:
                 default: noimage/default.png
@@ -111,6 +127,94 @@ extensions:
                     w: [300, 600, 900]
                     defaultW: 600
 ```
+
+A full example with all options of the extension (recommended values; without the options `limits` and `server` the extension behaves as 2.0):
+
+```neon
+68publishers.image_storage:
+    driver: imagick
+    limits: # global for all storages, see "Image limits"
+        max_width: 5000
+        max_height: 5000
+        max_frames: 100
+        max_pixels: 50000000
+        imagick:
+            memory: 256MiB
+            disk: null # 64 B × max_pixels if max_pixels is set
+            time: 30
+    storages:
+        local:
+            source_filesystem:
+                adapter: League\Flysystem\Local\LocalFilesystemAdapter(%appDir%/../private-data/images)
+                config: []
+            server: # see "Image server"
+                type: local
+                failed_variant_ttl: 3600 # disabled by default
+                lock_wait: 5
+                lock_factory: @lock.factory # not set by default
+            route: yes # not set by default
+            no_image: []
+            no_image_patterns: []
+            presets: []
+            modifiers: ['@default']
+            applicators: ['@default']
+            validators: ['@default']
+        cdn:
+            source_filesystem:
+                adapter: League\Flysystem\AwsS3V3\AwsS3V3Adapter(...)
+            server: external
+```
+
+### Image limits
+
+Source images are checked before they are decoded, both when a file is uploaded (`createResource*()`) and when the image server generates a variant.
+The check does not decode pixels:
+
+- `getimagesize()` reads the width and height from the header (for a GIF the logical screen, for a TIFF the first page).
+- With the `imagick` drivers, `Imagick::pingImageFile()` then reads the headers of all frames for the number of frames (the screen size × frames is checked against `max_pixels`).
+- Only if `max_frames` is set, the size of each frame is read and checked against `max_width`, `max_height` and `max_pixels` too (a frame can be bigger than the GIF screen).
+  The list length stays limited to `max_frames` + 1 for the ping, an image with more frames is rejected as soon as the limit is reached (the reported number of frames is then `max_frames` + 1).
+  Reading the sizes costs time growing with the square of the number of frames (about a minute for 20 000 frames, the ImageMagick `time` limit does not stop it), so keep `max_frames` reasonably low (e.g. 100).
+- Without `max_frames`, the sizes of the frames are not read: a frame bigger than the GIF screen passes `max_width`, `max_height` and `max_pixels`,
+  only the ImageMagick `width`/`height`/`area` resource limits stop it during decoding (status 500). Set `max_frames` whenever you set the other limits.
+  The width, height and area resource limits of ImageMagick are lifted for the ping and restored right after it. They are process-wide, other threads of a ZTS runtime (e.g. FrankenPHP) see the lifted values for the duration of the ping.
+- Only formats `getimagesize()` knows are checked (JPEG, PNG, GIF, WebP, AVIF, TIFF, BMP, ICO and other formats of PHP). Other formats (e.g. MIFF, or files ImageMagick recognizes by the extension only, such as ICO for the ping)
+  are left to the decoder, only the ImageMagick resource limits apply to them. Such an image over the ImageMagick limits fails during decoding
+  (the image server returns 500 and remembers the variant as failed if the decoder reports a broken image), an image over the limits in a checked format is rejected with 400.
+
+An image over the limits is not decoded and the exception `SixtyEightPublishers\ImageStorage\Exception\ImageLimitExceededException` is thrown.
+With the limits set, `createResourceFromFile()` accepts a local file or a URL only (not a data URI or the content itself), and `createResourceFromPsrStream()` decodes the checked file at the stream's `uri`.
+The exception extends `SixtyEightPublishers\FileStorage\Exception\FilesystemException` (the exception thrown for images that can not be decoded) and tells which limit was exceeded (`getLimit()`, `getActual()`, `getAllowed()`).
+
+No limit is set by default (the same as 2.0), each limit works independently: a limit that is not set is not checked and the ImageMagick resource limit keeps its default.
+The values below are recommended. The limits are global for all storages because the ImageMagick resource limits are global for the process.
+Each value can be an integer or a string, e.g. from an ENV variable (`::env(IMAGE_MAX_WIDTH, '')`). `null` or an empty string means "not set", so an ENV variable can be left empty.
+
+```neon
+68publishers.image_storage:
+    limits:
+        max_width: 5000 # px
+        max_height: 5000 # px
+        max_frames: 100 # frames of an animated image, counted with the "imagick" and "68publishers.imagick" drivers only (GD decodes the first frame only)
+        max_pixels: 50000000 # frames × width × height
+        imagick: # ImageMagick resource limits, set with the "imagick" and "68publishers.imagick" drivers only
+            memory: 256MiB # bytes or a number with a suffix K, M, G, T (KB, KiB etc. are the same, always 1024-based); used for the "memory" and "map" resources
+            disk: null # the same format as "memory", if not set and max_pixels is set: 64 B × max_pixels (3.2 GB here)
+            time: 30 # seconds, see below
+```
+
+With the `imagick` drivers the configured limits are also set as ImageMagick resource limits (`width`, `height`, `area` = `max_pixels`, `list-length` = `max_frames` + 1, `memory`, `map`, `disk` and `time`).
+A pixel cache that does not fit into `memory` is stored on the disk. ImageMagick 7 needs up to 16 B per pixel and resizing or encoding (e.g. an image with an alpha channel to JPEG) keeps more copies,
+so if `disk` is not set and `max_pixels` is, the disk limit is derived from `max_pixels` to let every image within the other limits be processed. If you set `disk` explicitly, keep it at least about 32 B × `max_pixels`.
+The encoded source and variant are held in PHP strings, so `memory_limit` of PHP must be big enough for them too.
+The `time` resource limit of ImageMagick counts the time of the whole process (not of one image), it is enforced loosely and depends on the ImageMagick version
+(some versions end the process when it is exceeded). It is not a hard bound of one image; leave it unset for long-running processes (workers, batch commands).
+The lock of a variant expires after `time` + 10 s (40 s if `time` is not set), so a slow generation can be started a second time by another request.
+Generated variants are limited too: the `Resize` applicator checks the computed width and height of a variant (after the pixel density) against `max_width` and `max_height`,
+and frames × width × height against `max_pixels` (all frames are resized by the `68publishers.imagick` driver), for all drivers before the image is resized.
+A bigger variant throws `ImageLimitExceededException` (the image server returns 400). With the `imagick` drivers the `width` and `height` resource limits apply as well.
+The `Resize` applicator gets the limits by autowiring, also if it is listed in the `applicators` option.
+Known limitation: a variant of an animated image generated by the `68publishers.imagick` driver can end with one frame only (the frames are merged by the encoder).
 
 ### Animated GIFs
 
@@ -377,6 +481,42 @@ RewriteRule ^(images\/)(.+) index.php [L]
 ```
 
 The Application will be called only if a static file has not yet been generated. Otherwise, the server will serve the static file.
+
+#### Error responses
+
+Error responses contain a generic message only (`Bad request.`, `Forbidden.`, `Not found.`, `Internal server error.`, `Service unavailable.`) and are sent as `application/json` with `X-Content-Type-Options: nosniff`.
+The original exception is the previous exception of the `ResponseException`, the presenter logs server errors (5xx) with it if a `Psr\Log\LoggerInterface` service exists.
+Invalid modifiers in the URL (including `w`/`h` smaller than 1) and images over the [limits](#image-limits) end with the status 400. A computed width or height smaller than 1 px (e.g. `w:1` of a wide image) is 1 px.
+
+Image responses never contain the `Set-Cookie` header (e.g. of a session started during the startup of the application) because they are public and cached by shared caches.
+
+#### Failed variants and concurrent requests
+
+The options are set per storage and apply to the local image server only. Each value can be an integer or a string (e.g. from an ENV variable), `null` or an empty string means the default.
+
+```neon
+68publishers.image_storage:
+    storages:
+        local:
+            server:
+                type: local
+                failed_variant_ttl: 3600 # seconds, null or 0 = disabled (the default)
+                lock_wait: 5 # seconds a request waits for a variant generated by another request
+                lock_factory: null # e.g. @lock.factory, a Symfony\Component\Lock\LockFactory service
+```
+
+When a variant can not be generated because of invalid input (status 400) or a source that can not be decoded, a marker file `<variant path>.failed` is written into the cache filesystem.
+Other failures are not remembered, the variant is generated again by the next request: reading the source (also an incomplete read, the size of the copy is compared with the size of the source)
+or writing the variant, and exhausted ImageMagick resources (memory, disk, time, e.g. under load).
+For the next `failed_variant_ttl` seconds requests for the variant end with the same status without reading and decoding the source again, then the variant is generated again.
+These repeated errors are not logged again (`ResponseException::isExpected()`), the failure is logged when it happens.
+The markers are deleted together with the variants (deleting of the source image, `image-storage:clean`).
+Deleting a single variant (a path info with modifiers) does not delete its marker, the marker expires after `failed_variant_ttl`.
+
+If the option `lock_factory` is set (requires `symfony/lock`), each variant is generated by one request at a time, other requests for the same variant wait for it at most `lock_wait` seconds, then the status 503 with the header `Retry-After` is returned (not logged, it is an expected condition).
+The lock expires after `limits.imagick.time` (30 s if not set) + 10 seconds, so a killed process does not block the variant for long (see the note about `time` in [Image limits](#image-limits)).
+If the lock store is not available, the variant is generated without the lock. `Retry-After` is at least 1 s, also with `lock_wait: 0` (no waiting).
+Use a lock store shared by all instances of the application (e.g. Redis) if there are more of them.
 
 ### External image server: an integration with AWS S3 and image-storage-lambda
 

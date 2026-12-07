@@ -5,7 +5,10 @@ declare(strict_types=1);
 namespace SixtyEightPublishers\ImageStorage\Tests\Cleaner;
 
 use League\Flysystem\FilesystemOperator;
+use League\Flysystem\InMemory\InMemoryFilesystemAdapter;
 use Mockery;
+use SixtyEightPublishers\FileStorage\Cleaner\DefaultFileKeepResolver;
+use SixtyEightPublishers\FileStorage\Cleaner\StorageCleaner as FileStorageCleaner;
 use SixtyEightPublishers\FileStorage\Cleaner\StorageCleanerInterface;
 use SixtyEightPublishers\ImageStorage\Cleaner\StorageCleaner;
 use SixtyEightPublishers\ImageStorage\Filesystem\Filesystem as ImageFilesystem;
@@ -202,6 +205,30 @@ final class StorageCleanerTest extends TestCase
         $cleaner->clean($filesystem, [
             StorageCleaner::OPTION_CACHE_ONLY => true,
         ]);
+    }
+
+    public function testMarkersOfFailedVariantsShouldBeCleaned(): void
+    {
+        $sourceFilesystem = new ImageFilesystem(new InMemoryFilesystemAdapter());
+        $cacheFilesystem = new ImageFilesystem(new InMemoryFilesystemAdapter());
+        $mountManager = new ImageMountManager([
+            ImagePersisterInterface::FILESYSTEM_NAME_SOURCE => $sourceFilesystem,
+            ImagePersisterInterface::FILESYSTEM_NAME_CACHE => $cacheFilesystem,
+        ]);
+
+        $sourceFilesystem->write('path/image', '... image content ...');
+        $cacheFilesystem->write('path/w:100/image.png', '... image content ...');
+        $cacheFilesystem->write('path/w:1/image.png.failed', '400');
+
+        $cleaner = new StorageCleaner(new FileStorageCleaner(new DefaultFileKeepResolver()));
+
+        Assert::same(2, $cleaner->getCount($mountManager, [StorageCleaner::OPTION_CACHE_ONLY => true]));
+
+        $cleaner->clean($mountManager, [StorageCleaner::OPTION_CACHE_ONLY => true]);
+
+        Assert::false($cacheFilesystem->fileExists('path/w:1/image.png.failed'));
+        Assert::false($cacheFilesystem->fileExists('path/w:100/image.png'));
+        Assert::true($sourceFilesystem->fileExists('path/image'));
     }
 
     public function testStorageShouldBeCleanedWithImageMountManagerAndCacheOnlyOption(): void
