@@ -51,8 +51,10 @@ use Throwable;
 use function array_shift;
 use function assert;
 use function count;
+use function explode;
 use function gc_collect_cycles;
 use function is_callable;
+use function is_dir;
 use function microtime;
 use function sys_get_temp_dir;
 use function time;
@@ -554,6 +556,94 @@ final class LocalImageServerFailuresTest extends TestCase
         Assert::false($filesystem->fileExists(self::MARKER));
     }
 
+    public function testMarkerShouldNotLeaveDirectoriesIfSourceNotFound(): void
+    {
+        $this->tmpDir = sys_get_temp_dir() . '/' . uniqid('ImageStorageTest', true);
+        $filesystem = new MountManager([
+            'cache' => new Filesystem(new LocalFilesystemAdapter($this->tmpDir)),
+            'source' => new Filesystem(new InMemoryFilesystemAdapter()),
+        ]);
+        $imageStorage = $this->createImageStorageOfMissingSource($filesystem);
+
+        Assert::same(404, $this->requestError($this->createServer($imageStorage, failedVariantTtl: 3600))->getHttpCode());
+        Assert::false(is_dir($this->tmpDir . '/path'));
+    }
+
+    public function testMarkerTimeInFutureShouldNotExtendFailure(): void
+    {
+        # a server with a clock ahead (or a broken content) must not extend the failure beyond the time of the file
+        $filesystem = $this->createLocalFilesystem();
+        $filesystem->write(self::MARKER, '500 ' . $this->createSourceRevision($filesystem) . ' ' . (time() + 1_000_000));
+        touch($this->tmpDir . '/path/w:100/image.png.failed', time() - 3600 - 10);
+
+        $imageStorage = $this->createImageStorage($filesystem);
+        $resource = Mockery::mock(ResourceInterface::class);
+        $imageStorage->shouldReceive('createResource')->once()->andReturn($resource);
+        $imageStorage->shouldReceive('save')->once()->with($resource)->andReturn(self::VARIANT);
+
+        $response = $this->createServer($imageStorage, failedVariantTtl: 3600, responseFactory: $this->expectImageResponse())
+            ->getImageResponse($this->createRequest());
+
+        Assert::same('image', $response->type);
+    }
+
+    public function testOwnMarkerThatCannotBeReadShouldBeDeleted(): void
+    {
+        $filesystem = Mockery::mock(FilesystemOperator::class);
+        $filesystem->shouldReceive('fileExists')->with(self::MARKER)->andReturn(false, true);
+        $filesystem->shouldReceive('fileSize')->with('source://' . self::SOURCE)->andReturn(10);
+        $filesystem->shouldReceive('lastModified')->with('source://' . self::SOURCE)->andReturn(100);
+        $filesystem->shouldReceive('write')->once()->with(self::MARKER, Mockery::pattern('/^pending 1 10:100 /'));
+        $filesystem->shouldReceive('read')->with(self::MARKER)->andThrow(UnableToReadFile::fromLocation(self::MARKER));
+        $filesystem->shouldReceive('delete')->once()->with(self::MARKER);
+
+        $imageStorage = $this->createImageStorage($filesystem);
+        $imageStorage->shouldReceive('createResource')->once()->andThrow(new FilesystemException('Unable to write.'));
+
+        $this->requestError($this->createServer($imageStorage, failedVariantTtl: 3600));
+    }
+
+    public function testMarkerOfReplacedSourceShouldBeDeletedOnlyIfItIsTheOneRead(): void
+    {
+        # another request replaced the marker of the old source by its own between the read and the delete
+        $time = time();
+        $filesystem = Mockery::mock(FilesystemOperator::class);
+        $filesystem->shouldReceive('fileExists')->with(self::MARKER)->andReturn(true);
+        $filesystem->shouldReceive('lastModified')->with(self::MARKER)->andReturn($time);
+        $filesystem->shouldReceive('read')->with(self::MARKER)->andReturn(
+            'pending 1 1:1 ' . $time . ' aaaaaaaaaaaaaaaa',
+            'pending 2 10:100 ' . $time . ' bbbbbbbbbbbbbbbb',
+        );
+        $filesystem->shouldReceive('fileSize')->with('source://' . self::SOURCE)->andReturn(10);
+        $filesystem->shouldReceive('lastModified')->with('source://' . self::SOURCE)->andReturn(100);
+        $filesystem->shouldReceive('write')->with(self::MARKER, Mockery::type('string'));
+        $filesystem->shouldNotReceive('delete');
+
+        $imageStorage = $this->createImageStorageOfMissingSource($filesystem);
+
+        Assert::same(404, $this->requestError($this->createServer($imageStorage, failedVariantTtl: 3600))->getHttpCode());
+    }
+
+    public function testEachGenerationShouldHaveItsOwnToken(): void
+    {
+        $filesystem = $this->createFilesystem();
+        $this->createSourceRevision($filesystem);
+        $imageStorage = $this->createImageStorage($filesystem);
+        $markers = [];
+        $imageStorage->shouldReceive('createResource')->twice()->andReturnUsing(static function () use ($filesystem, &$markers): never {
+            $markers[] = $filesystem->read(self::MARKER);
+
+            throw new FilesystemException('Unable to write.');
+        });
+        $server = $this->createServer($imageStorage, failedVariantTtl: 3600);
+
+        $this->requestError($server);
+        $this->requestError($server);
+
+        Assert::count(2, $markers);
+        Assert::notSame(explode(' ', $markers[0])[4], explode(' ', $markers[1])[4]);
+    }
+
     public function testMarkerShouldNotBeWrittenIfDisabled(): void
     {
         $filesystem = $this->createFilesystem();
@@ -814,6 +904,21 @@ final class LocalImageServerFailuresTest extends TestCase
         $pathInfo->shouldReceive('getExtension')->andReturn('png');
         $pathInfo->shouldReceive('withEncodedModifiers')->with('w:100')->andReturn($variant);
         $variant->shouldReceive('getPath')->andReturn(self::VARIANT);
+
+        return $imageStorage;
+    }
+
+    private function createImageStorageOfMissingSource(FilesystemOperator $filesystem): ImageStorageInterface&MockInterface
+    {
+        $variant = Mockery::mock(PathInfoInterface::class);
+        $imageStorage = $this->createImageStorage($filesystem, variant: $variant);
+        $sourcePathInfo = Mockery::mock(PathInfoInterface::class);
+
+        $imageStorage->shouldReceive('createResource')->once()->andThrow(new FileNotFoundException('path/image.png'));
+        $variant->shouldReceive('getModifiers')->andReturn(['w' => 100]);
+        $variant->shouldReceive('withModifiers')->with(null)->andReturn($sourcePathInfo);
+        $sourcePathInfo->shouldReceive('getPath')->andReturn(self::SOURCE);
+        $imageStorage->shouldReceive('resolveNoImage')->andThrow(new InvalidArgumentException('No image.'));
 
         return $imageStorage;
     }

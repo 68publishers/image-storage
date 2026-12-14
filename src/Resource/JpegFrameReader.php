@@ -11,8 +11,6 @@ use function min;
 use function ord;
 use function preg_match;
 use function strlen;
-use function strrev;
-use function strspn;
 use function substr;
 use function unpack;
 use const PREG_OFFSET_CAPTURE;
@@ -124,7 +122,7 @@ final class JpegFrameReader
     }
 
     /**
-     * The next marker is searched for in the whole buffer at once, a hostile file can have megabytes of other bytes
+     * The next marker is searched for in the whole buffer at once, a file can have megabytes of other bytes
      * or of stuffed zeros before it.
      *
      * @phpstan-impure
@@ -133,20 +131,28 @@ final class JpegFrameReader
     {
         while (true) {
             # fill bytes 0xFF, then the marker; "FF 00" is a stuffed zero, not a marker
-            if (1 === preg_match('/\xFF+([^\x00\xFF])/', $this->buffer, $matches, PREG_OFFSET_CAPTURE, $this->offset)) {
+            $found = preg_match('/\xFF+([^\x00\xFF])/', $this->buffer, $matches, PREG_OFFSET_CAPTURE, $this->offset);
+
+            if (1 === $found) {
                 $this->offset = $matches[1][1] + 1;
 
                 return ord($matches[1][0]);
             }
 
-            # a marker can continue in the next buffer after fill bytes at the end of this one
-            $fillBytes = substr($this->buffer, strlen($this->buffer) - strspn(strrev($this->buffer), "\xFF"));
+            # an error of PCRE, the file is not read further
+            if (false === $found) {
+                return null;
+            }
+
+            # a marker can continue in the next buffer after a fill byte at the end of this one; one byte is enough
+            # (any number of fill bytes may precede a marker), and only a byte not read yet (the end of skipped data is not a fill byte)
+            $fillByte = $this->offset < strlen($this->buffer) && "\xFF" === $this->buffer[-1] ? "\xFF" : '';
 
             if (!$this->fill()) {
                 return null;
             }
 
-            $this->buffer = $fillBytes . $this->buffer;
+            $this->buffer = $fillByte . $this->buffer;
         }
     }
 

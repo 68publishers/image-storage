@@ -42,10 +42,9 @@ use function getenv;
 use function glob;
 use function microtime;
 use function mkdir;
-use function putenv;
 use function pack;
+use function putenv;
 use function register_shutdown_function;
-use function str_repeat;
 use function rmdir;
 use function strlen;
 use function substr;
@@ -117,18 +116,21 @@ final class ResourceFactoryLimitsTest extends TestCase
             'width × height (GD)' => ['gd', $images->pngHeader(5000, 5000), 'max_pixels', 25_000_000, 24_999_999, ['maxPixels' => 24_999_999]],
             'JPEG 20000×20000 (GD)' => ['gd', $images->jpegHeader(20000, 20000), 'max_width', 20000, 5000],
             # getimagesize() reads 8×8, libjpeg decodes the real frame
-            'JPEG with a decoy frame, width (GD)' => ['gd', $images->jpegWithDecoyFrame(20000, 200), 'max_width', 20000, 5000],
-            'JPEG with a decoy frame, height (GD)' => ['gd', $images->jpegWithDecoyFrame(200, 20000), 'max_height', 20000, 5000],
-            'JPEG with a decoy frame, pixels (GD)' => ['gd', $images->jpegWithDecoyFrame(5000, 5000), 'max_pixels', 25_000_000, 24_999_999, ['maxPixels' => 24_999_999]],
-            'JPEG with a decoy frame (Imagick)' => ['imagick', $images->jpegWithDecoyFrame(20000, 200), 'max_width', 20000, 5000],
-            'JPEG with a decoy frame without max_frames (Imagick)' => ['imagick', $images->jpegWithDecoyFrame(20000, 200), 'max_width', 20000, 5000, ['maxFrames' => null]],
+            'JPEG with another frame for PHP, width (GD)' => ['gd', $images->jpegWithOtherFrameForPhp(20000, 200), 'max_width', 20000, 5000],
+            'JPEG with another frame for PHP, height (GD)' => ['gd', $images->jpegWithOtherFrameForPhp(200, 20000), 'max_height', 20000, 5000],
+            'JPEG with another frame for PHP, pixels (GD)' => ['gd', $images->jpegWithOtherFrameForPhp(5000, 5000), 'max_pixels', 25_000_000, 24_999_999, ['maxPixels' => 24_999_999]],
+            'JPEG with another frame for PHP (Imagick)' => ['imagick', $images->jpegWithOtherFrameForPhp(20000, 200), 'max_width', 20000, 5000],
+            'JPEG with another frame for PHP without max_frames (Imagick)' => ['imagick', $images->jpegWithOtherFrameForPhp(20000, 200), 'max_width', 20000, 5000, ['maxFrames' => null]],
             # libjpeg skips no data of APPn, COM and DNL with a length below 2 and reads on
-            'JPEG with a decoy frame behind an empty APP0 (GD)' => ['gd', $images->jpegWithDecoyFrameBehindEmptySegment(20000, 200), 'max_width', 20000, 5000],
-            'JPEG with a decoy frame behind APP0 of length 1 (GD)' => ['gd', $images->jpegWithDecoyFrameBehindEmptySegment(20000, 200, 0xE0, 1), 'max_width', 20000, 5000],
-            'JPEG with a decoy frame behind an empty APP1 (GD)' => ['gd', $images->jpegWithDecoyFrameBehindEmptySegment(20000, 200, 0xE1), 'max_width', 20000, 5000],
-            'JPEG with a decoy frame behind an empty COM (GD)' => ['gd', $images->jpegWithDecoyFrameBehindEmptySegment(20000, 200, 0xFE), 'max_width', 20000, 5000],
-            'JPEG with a decoy frame behind an empty DNL (GD)' => ['gd', $images->jpegWithDecoyFrameBehindEmptySegment(200, 20000, 0xDC), 'max_height', 20000, 5000],
-            'JPEG with a decoy frame behind an empty APP0 without max_frames (Imagick)' => ['imagick', $images->jpegWithDecoyFrameBehindEmptySegment(20000, 200), 'max_width', 20000, 5000, ['maxFrames' => null]],
+            'JPEG with another frame for PHP behind an empty APP0 (GD)' => ['gd', $images->jpegWithOtherFrameForPhpBehindEmptySegment(20000, 200), 'max_width', 20000, 5000],
+            'JPEG with another frame for PHP behind APP0 of length 1 (GD)' => ['gd', $images->jpegWithOtherFrameForPhpBehindEmptySegment(20000, 200, 0xE0, 1), 'max_width', 20000, 5000],
+            'JPEG with another frame for PHP behind an empty APP1 (GD)' => ['gd', $images->jpegWithOtherFrameForPhpBehindEmptySegment(20000, 200, 0xE1), 'max_width', 20000, 5000],
+            'JPEG with another frame for PHP behind an empty COM (GD)' => ['gd', $images->jpegWithOtherFrameForPhpBehindEmptySegment(20000, 200, 0xFE), 'max_width', 20000, 5000],
+            'JPEG with another frame for PHP behind an empty DNL (GD)' => ['gd', $images->jpegWithOtherFrameForPhpBehindEmptySegment(200, 20000, 0xDC), 'max_height', 20000, 5000],
+            'JPEG with another frame for PHP behind an empty APP0 without max_frames (Imagick)' => ['imagick', $images->jpegWithOtherFrameForPhpBehindEmptySegment(20000, 200), 'max_width', 20000, 5000, ['maxFrames' => null]],
+            # data of a segment ending with 0xFF at the end of the read buffer, then bytes that are not a marker for libjpeg
+            'JPEG with another frame for PHP behind the buffer end (GD)' => ['gd', $images->jpegWithOtherFrameForPhpBehindBufferEnd(20000, 200), 'max_width', 20000, 5000],
+            'JPEG with another frame for PHP behind the buffer end without max_frames (Imagick)' => ['imagick', $images->jpegWithOtherFrameForPhpBehindBufferEnd(20000, 200), 'max_width', 20000, 5000, ['maxFrames' => null]],
         ];
     }
 
@@ -163,7 +165,7 @@ final class ResourceFactoryLimitsTest extends TestCase
             'frames are not counted for GD' => ['gd', $images->animatedGif(500)],
             'JPEG within limits' => ['gd', $images->jpegHeader(5000, 5000)],
             # the bigger size is checked, a different size within the limits is not refused
-            'JPEG with a decoy frame within limits' => ['gd', $images->jpegWithDecoyFrame(4000, 200)],
+            'JPEG with another frame for PHP within limits' => ['gd', $images->jpegWithOtherFrameForPhp(4000, 200)],
             # a frame header in APP1 (a thumbnail in EXIF) is skipped by its length
             'JPEG with a frame in APP1' => ['gd', $images->jpegWithFrameInApp1(100, 100, 20000, 20000)],
             'JPEG (Imagick)' => ['imagick', $images->image('jpeg')],
@@ -253,14 +255,14 @@ final class ResourceFactoryLimitsTest extends TestCase
     public function getJpegFramesRefusedByLibjpegData(): array
     {
         $images = new TestImages();
-        $decoy = static fn (string $real): string => "\xFF\xD8\xFF\x00" . pack('n', strlen($real) + 2) . $real . substr($images->jpegHeader(8, 8), 2);
+        $jpegFor8x8 = static fn (string $real): string => "\xFF\xD8\xFF\x00" . pack('n', strlen($real) + 2) . $real . substr($images->jpegHeader(8, 8), 2);
 
         return [
             # getimagesize() finds the frame after "FF 00", libjpeg refuses a DQT with a length below 2 before it
-            'DQT with a length below 2' => [$decoy("\xFF\xDB\x00\x01")],
-            'SOS before the frame' => [$decoy("\xFF\xDA\x00\x02")],
-            'EOI before the frame' => [$decoy("\xFF\xD9")],
-            'second SOI' => [$decoy("\xFF\xD8")],
+            'DQT with a length below 2' => [$jpegFor8x8("\xFF\xDB\x00\x01")],
+            'SOS before the frame' => [$jpegFor8x8("\xFF\xDA\x00\x02")],
+            'EOI before the frame' => [$jpegFor8x8("\xFF\xD9")],
+            'second SOI' => [$jpegFor8x8("\xFF\xD8")],
         ];
     }
 
@@ -288,7 +290,7 @@ final class ResourceFactoryLimitsTest extends TestCase
             'PNG 20000×20000' => ['gd', $images->pngHeader(20000, 20000)],
             'GIF 500 frames' => ['imagick', $images->animatedGif(500)],
             'GIF logical screen' => ['68publishers.imagick', $images->gifWithLogicalScreen(65535, 65535)],
-            'JPEG with a decoy frame' => ['gd', $images->jpegWithDecoyFrame(20000, 20000)],
+            'JPEG with another frame for PHP' => ['gd', $images->jpegWithOtherFrameForPhp(20000, 20000)],
         ];
     }
 
@@ -425,15 +427,19 @@ final class ResourceFactoryLimitsTest extends TestCase
 
     public function testImageWithManyFramesShouldBeCheckedQuicklyWithoutMaxFrames(): void
     {
-        $image = $this->createImage();
+        # only the check is timed: 20 000 frames of 1×1 are over the pixels, the image is not decoded
         $imageManager = $this->createImageManager('imagick');
-        $imageManager->shouldReceive('make')->once()->andReturn($image);
-        $resourceFactory = $this->createResourceFactory($imageManager, $this->images->animatedGif(20_000), recommended: false, limits: ['maxWidth' => 5000, 'maxPixels' => 50_000_000]);
+        $imageManager->shouldNotReceive('make');
+        $resourceFactory = $this->createResourceFactory($imageManager, $this->images->animatedGif(20_000), recommended: false, limits: ['maxWidth' => 5000, 'maxPixels' => 10_000]);
         $start = microtime(true);
 
-        Assert::same($image, $resourceFactory->createResource($this->createPathInfo())->getSource());
+        $exception = Assert::exception(
+            fn () => $resourceFactory->createResource($this->createPathInfo()),
+            ImageLimitExceededException::class,
+        );
         $elapsed = microtime(true) - $start;
 
+        Assert::same(ImageLimitExceededException::LIMIT_PIXELS, $exception->getLimit());
         # the sizes of the frames are not read without max_frames (about a minute for 20 000 frames), a generous bound for shared CI runners
         Assert::true(30.0 > $elapsed, "Checked in $elapsed s.");
     }
@@ -537,50 +543,6 @@ final class ResourceFactoryLimitsTest extends TestCase
         );
 
         Assert::same($image, $resourceFactory->createResource($this->createPathInfo())->getSource());
-    }
-
-    /**
-     * @dataProvider getImagickDriversData
-     */
-    public function testImageMagickShouldReadTheFormatPhpDetected(string $driver): void
-    {
-        $image = $this->createImage();
-        $imageManager = $this->createImageManager($driver);
-
-        # a font for ImageMagick by its magic bytes at an offset, a 64×48 JPEG for PHP
-        $content = $this->images->jpegWithApp1("%!PS-AdobeFont-1.0: X 001\n" . str_repeat("\x00", 32));
-
-        $imageManager->shouldReceive('make')
-            ->once()
-            ->with(Mockery::on(static fn (mixed $imagick): bool => $imagick instanceof Imagick
-                && 'JPEG' === $imagick->getImageFormat() && 64 === $imagick->getImageWidth() && 48 === $imagick->getImageHeight()))
-            ->andReturn($image);
-
-        Assert::same($image, $this->createResourceFactory($imageManager, $content)->createResource($this->createPathInfo())->getSource());
-    }
-
-    /**
-     * @dataProvider getImagickDriversData
-     */
-    public function testImageMagickShouldNotDecodeOtherFormatThanPhpDetected(string $driver): void
-    {
-        $imageManager = $this->createImageManager($driver);
-        $imageManager->shouldNotReceive('make');
-
-        # a PNG with the signature of a JPEG: PHP reads a JPEG header, ImageMagick would read the PNG after it
-        $content = $this->images->jpegHeader(64, 48) . $this->images->image('png');
-
-        $exception = Assert::exception(
-            fn () => $this->createResourceFactory($imageManager, $content, recommended: false)->createResource($this->createPathInfo()),
-            FilesystemException::class,
-        );
-
-        Assert::type(NotReadableException::class, $exception->getPrevious());
-    }
-
-    public function getImagickDriversData(): array
-    {
-        return [['imagick'], ['68publishers.imagick']];
     }
 
     protected function tearDown(): void

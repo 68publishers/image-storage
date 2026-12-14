@@ -169,22 +169,25 @@ A full example with all options of the extension (recommended values; without th
 
 Source images are checked before they are decoded, both when a file is uploaded (`createResource*()`) and when the image server generates a variant.
 The type of the content is checked also without limits: `getimagesize()` must read the header, otherwise `UnreadableImageSizeException` is thrown,
-and the type it detects must be one of `SupportedType` (JPEG, PNG, GIF, WebP, AVIF and the types added by `SupportedType::setSupportedTypes()`), whatever the extension of the path says,
-otherwise `UnsupportedImageTypeException` is thrown. With the `imagick` drivers, ImageMagick reads the image in the format `getimagesize()` detected (it would choose the coder by the content itself, also by bytes inside a segment of a JPEG).
+and the type it detects must be one of `SupportedType`, whatever the extension of the path says, otherwise `UnsupportedImageTypeException` is thrown.
+`SupportedType` has JPEG, PNG, GIF, WebP and AVIF by default; `SupportedType::setSupportedTypes()` replaces the list, so list the default types too to keep them.
+A type can be listed by any of its usual MIME types (e.g. `image/jpg`, `image/x-ms-bmp`). Only raster types are accepted: JPEG, PNG, GIF, WebP, AVIF, BMP, WBMP, ICO, PSD and TIFF;
+another type `getimagesize()` detects (e.g. SVG and HEIF since PHP 8.5) is refused also when it is listed.
+With the `imagick` drivers, ImageMagick reads the image (and pings it) with the coder of the detected type (`JPEG:<path>`), it would choose the coder by the content itself, also by bytes inside a segment of a JPEG.
 A source that is not a local file (a data URI or the content itself, accepted without limits only) can not be checked.
 
 The check of the limits does not decode pixels:
 
 - `getimagesize()` reads the width and height from the header (for a GIF the logical screen).
 - For a JPEG, the size of the first frame is read also as libjpeg (used by GD and ImageMagick) finds it, the bigger of both sizes is checked. A JPEG in which libjpeg finds no frame before the scan is refused with `UnreadableImageSizeException`.
-- With the `imagick` drivers, `Imagick::pingImageBlob()` then reads the headers of all frames for the number of frames (the screen size × frames is checked against `max_pixels`).
+- With the `imagick` drivers, `Imagick::pingImage()` then reads the headers of all frames for the number of frames (the screen size × frames is checked against `max_pixels`).
 - Only if `max_frames` is set, the size of each frame is read and checked against `max_width`, `max_height` and `max_pixels` too (a frame can be bigger than the GIF screen).
   The list length stays limited to `max_frames` + 1 for the ping, an image with more frames is rejected as soon as the limit is reached (the reported number of frames is then `max_frames` + 1).
   Reading the sizes costs time growing with the square of the number of frames (about a minute for 20 000 frames, the ImageMagick `time` limit does not stop it), so keep `max_frames` reasonably low (e.g. 100).
 - Without `max_frames`, the sizes of the frames are not read: a frame bigger than the GIF screen passes `max_width`, `max_height` and `max_pixels`,
   only the ImageMagick `width`/`height`/`area` resource limits stop it during decoding (status 500). Set `max_frames` whenever you set the other limits.
   The width, height and area resource limits of ImageMagick are lifted for the ping and restored right after it. They are process-wide, other threads of a ZTS runtime (e.g. FrankenPHP) see the lifted values for the duration of the ping.
-- Formats added by `SupportedType::setSupportedTypes()` are checked by the size `getimagesize()` reads (for a TIFF the first page), only the ImageMagick resource limits apply to their frames.
+- Formats added by `SupportedType::setSupportedTypes()` are checked the same way: with the `imagick` drivers and `max_frames`, each frame (e.g. a page of a TIFF or a layer of a PSD) is checked against the limits, otherwise the size `getimagesize()` reads (for a TIFF the first page).
 
 An image over the limits is not decoded and the exception `SixtyEightPublishers\ImageStorage\Exception\ImageLimitExceededException` is thrown.
 With the limits set, `createResourceFromFile()` accepts a local file or a URL only (not a data URI or the content itself), and `createResourceFromPsrStream()` decodes the checked file at the stream's `uri`.
@@ -525,15 +528,20 @@ A process that ends during the generation (a fatal error such as the memory limi
 an older one means the generation ended or is slower than the lock: the variant is generated once more, and when the second attempt leaves its marker too,
 requests end with the status 500 for `failed_variant_ttl` seconds after the lock time. The marker contains the time it was written.
 A pending marker found by a request that holds the lock of the variant counts as an ended attempt also when it is younger (lock stores such as `flock`, a semaphore
-or PostgreSQL release the lock of a process that died). Without a lock, a request keeps the time of a younger pending marker, so the attempts end after the lock time too.
+or PostgreSQL release the lock of a process that died). Without a lock, a request keeps the time of a younger pending marker, so the attempts of requests one after another end after the lock time too;
+concurrent requests without a lock may start the attempts again. The failures with the status 400 are remembered with or without a lock, a generation that ended with a fatal error reliably only with `lock_factory`: set both.
+A time in the marker later than the current time (e.g. a server with a clock ahead) is not used, the time of the file is.
 A generation deletes or replaces only its own marker (by the token), not the marker of a generation that started after its lock expired;
-a read and the following write or delete are not atomic, a marker written in between is lost (that costs one more attempt at most).
+a read and the following write or delete are not atomic, a marker written in between is lost and the attempts start again (up to two more generations).
+With a lock shared by all instances that takes a generation slower than the lock; without a lock, or with a lock store of each instance, it happens to concurrent requests.
 Version 2.1.0 does not read the markers of 2.1.1: it deletes them and generates the variant again, so while both versions run (a rolling deployment) or after going back to 2.1.0 a failed variant is generated again.
 
 If the option `lock_factory` is set (requires `symfony/lock`), each variant is generated by one request at a time, other requests for the same variant wait for it at most `lock_wait` seconds, then the status 503 with the header `Retry-After` is returned (not logged, it is an expected condition).
 The lock expires after `limits.imagick.time` (30 s if not set) + 10 seconds, so a killed process does not block the variant for long (see the note about `time` in [Image limits](#image-limits)).
 If the lock store is not available, the variant is generated without the lock. `Retry-After` is at least 1 s, also with `lock_wait: 0` (no waiting).
-Use a lock store shared by all instances of the application (e.g. Redis) if there are more of them.
+With more than one instance (several pods or servers sharing the cache), the lock store must be shared by all of them, e.g. Redis (`RedisStore`) or a database.
+That is the only way to keep one generation per variant and a correct count of attempts: a lock store local to each instance (`FlockStore`, `SemaphoreStore`) does not see the locks of the other instances,
+concurrent generations of the same variant then run on every instance and may be answered with the status 500.
 
 ### External image server: an integration with AWS S3 and image-storage-lambda
 
