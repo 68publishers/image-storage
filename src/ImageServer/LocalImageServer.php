@@ -27,6 +27,7 @@ use Symfony\Component\Lock\Exception\ExceptionInterface as LockExceptionInterfac
 use Symfony\Component\Lock\LockFactory;
 use Symfony\Component\Lock\LockInterface;
 use Throwable;
+use function array_slice;
 use function assert;
 use function count;
 use function explode;
@@ -277,12 +278,15 @@ final class LocalImageServer implements ImageServerInterface
                 return 1;
             }
 
-            $age = time() - $filesystem->lastModified($markerPath);
-
-            # "<HTTP code> <revision of the source>", or "pending <attempt> <revision>" while a request generates the variant
-            $marker = explode(' ', $filesystem->read($markerPath), 3);
+            # "<HTTP code> <revision of the source> <time>", or "pending <attempt> <revision> <time>" while a request generates
+            # the variant; the age comes from the same read as the state (another request may replace the marker meanwhile),
+            # a marker of 2.1.0 has no time, the time of the file is used then
+            $marker = explode(' ', $filesystem->read($markerPath));
             $pending = self::PENDING_MARKER === $marker[0];
-            $revision = ($pending ? $marker[2] ?? '' : $marker[1] ?? '');
+            $fields = $pending ? array_slice($marker, 2) : array_slice($marker, 1);
+            $revision = $fields[0] ?? '';
+            $time = $fields[1] ?? '';
+            $age = time() - ('' !== $time ? (int) $time : $filesystem->lastModified($markerPath));
 
             # the source was replaced after the failure, e.g. while the failed request was running
             if ($revision !== $this->getSourceRevision($pathInfo)) {
@@ -333,7 +337,7 @@ final class LocalImageServer implements ImageServerInterface
         }
 
         try {
-            $this->imageStorage->getFilesystem()->write($this->getFailedMarkerPath($pathInfo), $state . ' ' . $sourceRevision);
+            $this->imageStorage->getFilesystem()->write($this->getFailedMarkerPath($pathInfo), $state . ' ' . $sourceRevision . ' ' . time());
         } catch (LeagueFilesystemException) {
             # the original error is more important
         }

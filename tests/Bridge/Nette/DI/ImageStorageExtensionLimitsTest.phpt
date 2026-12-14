@@ -185,7 +185,7 @@ final class ImageStorageExtensionLimitsTest extends TestCase
         assert($response instanceof ErrorResponse);
         Assert::same(400, $response->getException()->getHttpCode());
         Assert::same('Bad request.', $response->getException()->getMessage());
-        Assert::match('400 %d%:%d%', $storage->getFilesystem()->read('cache://test/w:0/wide.png.failed'));
+        Assert::match('400 %d%:%d% %d%', $storage->getFilesystem()->read('cache://test/w:0/wide.png.failed'));
 
         # the variant within the limits is still generated
         Assert::type(ImageResponse::class, $this->request($storage, 'test/w:200/wide.png'));
@@ -204,7 +204,7 @@ final class ImageStorageExtensionLimitsTest extends TestCase
         assert($response instanceof ErrorResponse);
         Assert::same(400, $response->getException()->getHttpCode());
         Assert::type(ImageLimitExceededException::class, $response->getException()->getPrevious());
-        Assert::match('400 %d%:%d%', $storage->getFilesystem()->read('cache://test/w:5001/small.png.failed'));
+        Assert::match('400 %d%:%d% %d%', $storage->getFilesystem()->read('cache://test/w:5001/small.png.failed'));
 
         Assert::type(ImageResponse::class, $this->request($storage, 'test/w:5000/small.png'));
     }
