@@ -27,7 +27,11 @@ use Tester\Environment;
 use Tester\TestCase;
 use function assert;
 use function extension_loaded;
+use function file_put_contents;
 use function microtime;
+use function str_ends_with;
+use function sys_get_temp_dir;
+use function unlink;
 use function uopz_redefine;
 use function uopz_set_hook;
 use function uopz_set_return;
@@ -158,6 +162,34 @@ final class ResourceFactoryImagickFallbacksTest extends TestCase
 
         Assert::count(1, $paths);
         Assert::match('JPEG:%a%', $paths[0]);
+    }
+
+    public function testPingShouldNotBeGivenNameEndingWithBracket(): void
+    {
+        # ImageMagick reads "photo.jpg[0]" as the frame 0 of "photo.jpg"
+        $filename = sys_get_temp_dir() . '/ImageStorageTest.jpg[0]';
+        file_put_contents($filename, (new TestImages())->image('jpeg'));
+        $paths = [];
+        uopz_set_hook(Imagick::class, 'pingImage', static function (string $filename) use (&$paths): void {
+            $paths[] = $filename;
+        });
+
+        try {
+            $image = Mockery::mock(Image::class);
+            $image->shouldReceive('setFileInfoFromPath')->zeroOrMoreTimes();
+            $imageManager = Mockery::mock(ImageManager::class);
+            $imageManager->config = ['driver' => 'imagick'];
+            $imageManager->shouldReceive('make')->once()->andReturn($image);
+
+            $this->createResourceFactory($imageManager, '', new ImageLimits(maxFrames: 100))->createResourceFromFile($this->createPathInfo(), $filename);
+        } finally {
+            uopz_unset_hook(Imagick::class, 'pingImage');
+            unlink($filename);
+        }
+
+        Assert::count(1, $paths);
+        Assert::match('JPEG:%a%', $paths[0]);
+        Assert::false(str_ends_with($paths[0], ']'));
     }
 
     private function createResourceFactory(ImageManager $imageManager, string $content, ImageLimits $limits): ResourceFactory

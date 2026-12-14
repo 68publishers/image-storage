@@ -18,6 +18,7 @@ use League\Flysystem\InMemory\InMemoryFilesystemAdapter;
 use League\Flysystem\MountManager;
 use Mockery;
 use Mockery\MockInterface;
+use Nette\Utils\FileSystem as NetteFileSystem;
 use SixtyEightPublishers\FileStorage\Config\ConfigInterface;
 use SixtyEightPublishers\FileStorage\Exception\FilesystemException;
 use SixtyEightPublishers\FileStorage\PathInfoInterface as FilePathInfoInterface;
@@ -35,9 +36,11 @@ use Tester\TestCase;
 use function array_combine;
 use function array_map;
 use function file_put_contents;
+use function mkdir;
 use function str_repeat;
 use function sys_get_temp_dir;
 use function tempnam;
+use function uniqid;
 use function unlink;
 use const PHP_VERSION_ID;
 
@@ -98,10 +101,16 @@ final class ResourceFactoryImageTypeTest extends TestCase
         Assert::type(NotReadableException::class, $exception->getPrevious());
     }
 
-    public function testImageMagickShouldReadFileWithSpecialCharactersInItsName(): void
+    /**
+     * @dataProvider getSpecialNamesData
+     */
+    public function testImageMagickShouldReadFileWithSpecialCharactersInItsName(string $name): void
     {
-        $filename = sys_get_temp_dir() . '/ImageStorageTest[0]:x.jpg';
-        file_put_contents($filename, $this->images->image('jpeg'));
+        # ImageMagick reads "photo.jpg[0]" as the frame 0 of "photo.jpg" if that file exists
+        $dir = sys_get_temp_dir() . '/' . uniqid('ImageStorageTest', true);
+        mkdir($dir);
+        file_put_contents($dir . '/photo.jpg', $this->images->image('jpeg', 10, 10));
+        file_put_contents($dir . '/' . $name, $this->images->image('jpeg'));
         $image = $this->createImage();
         $imageManager = $this->createImageManager('imagick');
         $imageManager->shouldReceive('make')
@@ -110,10 +119,15 @@ final class ResourceFactoryImageTypeTest extends TestCase
             ->andReturn($image);
 
         try {
-            Assert::same($image, $this->createResourceFactory($imageManager, '', false)->createResourceFromFile($this->createPathInfo(), $filename)->getSource());
+            Assert::same($image, $this->createResourceFactory($imageManager, '', false)->createResourceFromFile($this->createPathInfo(), $dir . '/' . $name)->getSource());
         } finally {
-            unlink($filename);
+            NetteFileSystem::delete($dir);
         }
+    }
+
+    public function getSpecialNamesData(): array
+    {
+        return [['photo[0]:x.jpg'], ['photo.jpg[0]'], ['photo.jpg[10x10]']];
     }
 
     /**
