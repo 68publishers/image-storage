@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.1.1] - 2026-12-14
+
+### Changed
+
+- The image limits check the size of a JPEG frame also as libjpeg (used by GD and ImageMagick) finds it, the bigger of the size read by `getimagesize()` and the size of the first frame is checked. Before, a JPEG whose header `getimagesize()` reads differently was checked with another size than the decoded one.
+- With the image limits set, an image recognized by its signature (JPEG, PNG, GIF, WebP) whose size `getimagesize()` can't read is refused with `UnreadableImageSizeException` (extends `FilesystemException`) instead of being decoded without a check; the local image server returns the status 400 for it.
+- The pixels of an image checked with the `imagick` drivers are frames × the checked width and height (before frames × the size from `getimagesize()`).
+- The local image server with `server.failed_variant_ttl` writes the marker `<variant>.failed` with the state `pending` before generating a variant and deletes it after the variant is saved (or after a failure that is not remembered). A process that ends during the generation (a fatal error, e.g. the memory limit, or a killed process) leaves the marker, the variant counts as failed after the lock time (the ImageMagick time limit, 30 s if not set, + 10 s) for `failed_variant_ttl` seconds and is not generated again meanwhile. Before, every request after the lock expired generated the variant again. A pending marker younger than the lock time is ignored (the lock decides). Generating a variant writes and deletes one more file in the cache filesystem.
+
 ## [2.1.0] - 2026-12-08
 
 No BC breaks in the API or the configuration, the new features are off unless configured. See [Upgrade from 2.0](README.md#from-20-to-21) for the changed behaviour of the image server.
@@ -421,7 +430,8 @@ No BC breaks in the API or the configuration, the new features are off unless co
 
 - First release (Nette `^2.4`).
 
-[Unreleased]: https://github.com/68publishers/image-storage/compare/v2.1.0...HEAD
+[Unreleased]: https://github.com/68publishers/image-storage/compare/v2.1.1...HEAD
+[2.1.1]: https://github.com/68publishers/image-storage/compare/v2.1.0...v2.1.1
 [2.1.0]: https://github.com/68publishers/image-storage/compare/v2.0.0...v2.1.0
 [2.0.0]: https://github.com/68publishers/image-storage/compare/v1.8.2...v2.0.0
 [1.8.2]: https://github.com/68publishers/image-storage/compare/v1.8.1...v1.8.2
