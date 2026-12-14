@@ -160,7 +160,7 @@ final class LocalImageServerFailuresTest extends TestCase
         Assert::false($firstResponseException->isExpected());
         Assert::null($firstResponseException->getRetryAfter());
         Assert::true($filesystem->fileExists(self::MARKER));
-        Assert::same($this->createMarker($filesystem, 500), $filesystem->read(self::MARKER));
+        Assert::match($this->createMarker($filesystem, 500) . ' %d%', $filesystem->read(self::MARKER));
 
         # createResource() is expected once only
         $responseException = $this->requestError($server);
@@ -220,7 +220,7 @@ final class LocalImageServerFailuresTest extends TestCase
         $imageStorage->shouldReceive('createResource')->once()->andThrow($this->createDecodingException(new ImagickException('insufficient image data in file', 425)));
 
         Assert::same(500, $this->requestError($server)->getHttpCode());
-        Assert::same($this->createMarker($filesystem, 500), $filesystem->read(self::MARKER));
+        Assert::match($this->createMarker($filesystem, 500) . ' %d%', $filesystem->read(self::MARKER));
         Assert::same(500, $this->requestError($server)->getHttpCode());
     }
 
@@ -273,11 +273,13 @@ final class LocalImageServerFailuresTest extends TestCase
         $imageStorage->shouldReceive('save')->once()->with($resource)->andThrow(new ModifierException('The resulting size of the image 1x0 is not valid.'));
 
         Assert::same(400, $this->requestError($server)->getHttpCode());
-        Assert::same($this->createMarker($filesystem, 400), $filesystem->read(self::MARKER));
+        Assert::match($this->createMarker($filesystem, 400) . ' %d%', $filesystem->read(self::MARKER));
         Assert::same(400, $this->requestError($server)->getHttpCode());
     }
 
     /**
+     * A marker of 2.1.0 has no time, its age is the time of the file.
+     *
      * @dataProvider getMarkerAgesData
      */
     public function testFailedVariantShouldBeGeneratedAgainAfterTtl(int $age, bool $generated): void
@@ -331,7 +333,7 @@ final class LocalImageServerFailuresTest extends TestCase
 
         Assert::same('image', $response->type);
         # a process that dies during the generation leaves it
-        Assert::same('pending 1 ' . $this->createSourceRevision($filesystem), $markerDuringGeneration);
+        Assert::match('pending 1 ' . $this->createSourceRevision($filesystem) . ' %d%', (string) $markerDuringGeneration);
         Assert::false($filesystem->fileExists(self::MARKER));
     }
 
@@ -342,8 +344,8 @@ final class LocalImageServerFailuresTest extends TestCase
     {
         $filesystem = $this->createLocalFilesystem();
         $revision = $this->createSourceRevision($filesystem);
-        $filesystem->write(self::MARKER, 'pending ' . $attempt . ' ' . $revision);
-        touch($this->tmpDir . '/path/w:100/image.png.failed', time() - $age);
+        # the age is the time in the marker, not the time of the file
+        $filesystem->write(self::MARKER, 'pending ' . $attempt . ' ' . $revision . ' ' . (time() - $age));
 
         $imageStorage = $this->createImageStorage($filesystem);
         $resource = Mockery::mock(ResourceInterface::class);
@@ -360,7 +362,7 @@ final class LocalImageServerFailuresTest extends TestCase
                 ->getImageResponse($this->createRequest());
 
             Assert::same('image', $response->type);
-            Assert::same('pending ' . $nextAttempt . ' ' . $revision, $markerDuringGeneration);
+            Assert::match('pending ' . $nextAttempt . ' ' . $revision . ' %d%', (string) $markerDuringGeneration);
             Assert::false($filesystem->fileExists(self::MARKER));
 
             return;
@@ -386,6 +388,25 @@ final class LocalImageServerFailuresTest extends TestCase
             'second attempt older than the lock' => [2, 100, null],
             'second attempt expired' => [2, 40 + 3600, 1],
         ];
+    }
+
+    public function testAgeShouldBeReadFromTheSameRecordAsTheState(): void
+    {
+        # another request replaced an old marker of the first attempt by its second attempt between two reads:
+        # the old time of the file must not be combined with the fresh second attempt
+        $filesystem = $this->createLocalFilesystem();
+        $filesystem->write(self::MARKER, 'pending 2 ' . $this->createSourceRevision($filesystem) . ' ' . time());
+        touch($this->tmpDir . '/path/w:100/image.png.failed', time() - 100);
+
+        $imageStorage = $this->createImageStorage($filesystem);
+        $resource = Mockery::mock(ResourceInterface::class);
+        $imageStorage->shouldReceive('createResource')->once()->andReturn($resource);
+        $imageStorage->shouldReceive('save')->once()->with($resource)->andReturn(self::VARIANT);
+
+        $response = $this->createServer($imageStorage, failedVariantTtl: 3600, responseFactory: $this->expectImageResponse())
+            ->getImageResponse($this->createRequest());
+
+        Assert::same('image', $response->type);
     }
 
     public function testPendingMarkerOfReplacedSourceShouldBeIgnored(): void
