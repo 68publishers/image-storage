@@ -6,6 +6,7 @@ namespace SixtyEightPublishers\ImageStorage\Tests\Fixtures;
 
 use Imagick;
 use function array_map;
+use function chr;
 use function crc32;
 use function pack;
 use function str_repeat;
@@ -115,6 +116,44 @@ final class TestImages
         $app1 = 'Exif' . "\x00\x00" . $this->jpegSof($app1Width, $app1Height);
 
         return "\xFF\xD8\xFF\xE1" . pack('n', strlen($app1) + 2) . $app1 . $this->jpegSof($width, $height) . "\xFF\xD9";
+    }
+
+    /**
+     * The same as jpegWithDecoyFrame(), with a segment of the given marker and a length below 2 in front of the real headers:
+     * libjpeg skips no data of APPn, COM or DNL with such a length and reads on.
+     */
+    public function jpegWithDecoyFrameBehindEmptySegment(int $width, int $height, int $marker = 0xE0, int $length = 0): string
+    {
+        $real = "\xFF" . chr($marker) . pack('n', $length) . $this->jpegApp0() . $this->jpegSof($width, $height) . "\xFF\xD9";
+
+        return "\xFF\xD8\xFF\x00" . pack('n', strlen($real) + 2) . $real . $this->jpegSof(8, 8) . "\xFF\xD9";
+    }
+
+    /**
+     * A complete image encoded by ImageMagick, e.g. jpeg, png, gif, webp.
+     */
+    public function image(string $format, int $width = 64, int $height = 48): string
+    {
+        $imagick = new Imagick();
+        $imagick->newImage($width, $height, 'white', $format);
+
+        return $imagick->getImageBlob();
+    }
+
+    /**
+     * A complete JPEG with the given bytes at the start of an APP1 segment (ImageMagick detects some formats by bytes at an offset).
+     */
+    public function jpegWithApp1(string $app1, int $width = 64, int $height = 48): string
+    {
+        return "\xFF\xD8\xFF\xE1" . pack('n', strlen($app1) + 2) . $app1 . substr($this->image('jpeg', $width, $height), 2);
+    }
+
+    /**
+     * Only the file header and the info header of a BMP, enough for getimagesize().
+     */
+    public function bmpHeader(int $width, int $height): string
+    {
+        return 'BM' . pack('VvvV', 54, 0, 0, 54) . pack('VVVvvVVVVVV', 40, $width, $height, 1, 24, 0, 0, 0, 0, 0, 0);
     }
 
     /**

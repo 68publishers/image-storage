@@ -7,15 +7,21 @@ namespace SixtyEightPublishers\ImageStorage\Resource;
 use function fclose;
 use function fopen;
 use function fread;
+use function min;
 use function ord;
+use function preg_match;
 use function strlen;
+use function strrev;
+use function strspn;
 use function substr;
 use function unpack;
+use const PREG_OFFSET_CAPTURE;
 
 /**
  * Reads the size of a JPEG frame the way libjpeg finds it (jdmarker.c): after SOI, bytes up to the next 0xFF are skipped,
  * fill bytes 0xFF are skipped, "FF 00" is not a marker and is skipped as well, every other marker with a length is skipped
- * by its length, and the first SOFn before SOS gives the size. getimagesize() reads some files differently (e.g. it takes
+ * by its length (APPn, COM and DNL with a length below 2 have no data, libjpeg skips nothing), and the first SOFn before SOS
+ * gives the size. getimagesize() reads some files differently (e.g. it takes
  * "FF 00" for a segment with a length), so the size checked by the limits could differ from the size decoded by GD or ImageMagick.
  *
  * @internal
@@ -99,8 +105,17 @@ final class JpegFrameReader
 
             $length = (ord($length[0]) << 8) | ord($length[1]);
 
-            # the length includes its two bytes, libjpeg refuses a shorter one
-            if (2 > $length || !$this->skip($length - 2)) {
+            # the length includes its two bytes; libjpeg skips the rest of APPn, COM and DNL (skip_variable(), get_interesting_appn()),
+            # a shorter length has no data, and refuses another marker with a shorter length
+            if (2 > $length) {
+                if ((0xE0 <= $marker && 0xEF >= $marker) || 0xFE === $marker || 0xDC === $marker) {
+                    continue;
+                }
+
+                return null;
+            }
+
+            if (!$this->skip($length - 2)) {
                 return null;
             }
         }
@@ -109,42 +124,30 @@ final class JpegFrameReader
     }
 
     /**
+     * The next marker is searched for in the whole buffer at once, a hostile file can have megabytes of other bytes
+     * or of stuffed zeros before it.
+     *
      * @phpstan-impure
      */
     private function nextMarker(): ?int
     {
         while (true) {
-            do {
-                $byte = $this->readByte();
+            # fill bytes 0xFF, then the marker; "FF 00" is a stuffed zero, not a marker
+            if (1 === preg_match('/\xFF+([^\x00\xFF])/', $this->buffer, $matches, PREG_OFFSET_CAPTURE, $this->offset)) {
+                $this->offset = $matches[1][1] + 1;
 
-                if (null === $byte) {
-                    return null;
-                }
-            } while (0xFF !== $byte);
-
-            do {
-                $byte = $this->readByte();
-
-                if (null === $byte) {
-                    return null;
-                }
-            } while (0xFF === $byte);
-
-            # "FF 00" is a stuffed zero, not a marker
-            if (0x00 !== $byte) {
-                return $byte;
+                return ord($matches[1][0]);
             }
+
+            # a marker can continue in the next buffer after fill bytes at the end of this one
+            $fillBytes = substr($this->buffer, strlen($this->buffer) - strspn(strrev($this->buffer), "\xFF"));
+
+            if (!$this->fill()) {
+                return null;
+            }
+
+            $this->buffer = $fillBytes . $this->buffer;
         }
-    }
-
-    /**
-     * @phpstan-impure
-     */
-    private function readByte(): ?int
-    {
-        $byte = $this->readBytes(1);
-
-        return '' === $byte ? null : ord($byte);
     }
 
     /**
@@ -173,7 +176,17 @@ final class JpegFrameReader
      */
     private function skip(int $length): bool
     {
-        return strlen($this->readBytes($length)) === $length;
+        while (0 < $length) {
+            if ($this->offset >= strlen($this->buffer) && !$this->fill()) {
+                return false;
+            }
+
+            $skipped = min($length, strlen($this->buffer) - $this->offset);
+            $this->offset += $skipped;
+            $length -= $skipped;
+        }
+
+        return true;
     }
 
     private function fill(): bool

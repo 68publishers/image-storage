@@ -26,6 +26,7 @@ use SixtyEightPublishers\ImageStorage\Resource\ImageResource;
 use SixtyEightPublishers\ImageStorage\Resource\ResourceFactory;
 use SixtyEightPublishers\ImageStorage\Resource\ResourceInterface;
 use SixtyEightPublishers\ImageStorage\Resource\TmpFileImageResource;
+use SixtyEightPublishers\ImageStorage\Tests\Fixtures\TestImages;
 use Tester\Assert;
 use Tester\TestCase;
 use function file_exists;
@@ -122,6 +123,8 @@ final class ResourceFactoryTest extends TestCase
         $modifierFacade = Mockery::mock(ModifierFacadeInterface::class);
         $pathInfo = Mockery::mock(FilePathInfoInterface::class);
         $image = Mockery::mock(Image::class);
+        # the content must be an image of a supported type
+        $content = (new TestImages())->pngHeader(10, 10);
 
         $pathInfo->shouldReceive('getPath')
             ->once()
@@ -131,15 +134,15 @@ final class ResourceFactoryTest extends TestCase
         $imageManager->shouldReceive('make')
             ->once()
             ->with(Mockery::type('string'))
-            ->andReturnUsing(static function (string $filename) use ($image) {
+            ->andReturnUsing(static function (string $filename) use ($image, $content) {
                 Assert::true(file_exists($filename));
-                Assert::same('... image content ...', file_get_contents($filename));
+                Assert::same($content, file_get_contents($filename));
 
                 return $image;
             });
 
         $filesystem = $this->createFilesystem([
-            'var/www/file' => '... image content ...',
+            'var/www/file' => $content,
         ]);
 
         $resourceFactory = new ResourceFactory($filesystem, $imageManager, $modifierFacade, $this->createConfig());
@@ -158,6 +161,8 @@ final class ResourceFactoryTest extends TestCase
         $modifierFacade = Mockery::mock(ModifierFacadeInterface::class);
         $pathInfo = Mockery::mock(ImagePathInfoInterface::class);
         $image = Mockery::mock(Image::class);
+        # the content must be an image of a supported type
+        $content = (new TestImages())->pngHeader(10, 10);
 
         $pathInfo->shouldReceive('getPath')
             ->once()
@@ -172,15 +177,15 @@ final class ResourceFactoryTest extends TestCase
         $imageManager->shouldReceive('make')
             ->once()
             ->with(Mockery::type('string'))
-            ->andReturnUsing(static function (string $filename) use ($image) {
+            ->andReturnUsing(static function (string $filename) use ($image, $content) {
                 Assert::true(file_exists($filename));
-                Assert::same('... image content ...', file_get_contents($filename));
+                Assert::same($content, file_get_contents($filename));
 
                 return $image;
             });
 
         $filesystem = $this->createFilesystem([
-            'var/www/file' => '... image content ...',
+            'var/www/file' => $content,
         ]);
 
         $resourceFactory = new ResourceFactory($filesystem, $imageManager, $modifierFacade, $this->createConfig());
@@ -200,6 +205,8 @@ final class ResourceFactoryTest extends TestCase
         $pathInfo = Mockery::mock(ImagePathInfoInterface::class);
         $modifiedPathInfo = Mockery::mock(ImagePathInfoInterface::class);
         $image = Mockery::mock(Image::class);
+        # the content must be an image of a supported type
+        $content = (new TestImages())->pngHeader(10, 10);
 
         $pathInfo->shouldReceive('getModifiers')
             ->once()
@@ -219,15 +226,15 @@ final class ResourceFactoryTest extends TestCase
         $imageManager->shouldReceive('make')
             ->once()
             ->with(Mockery::type('string'))
-            ->andReturnUsing(static function (string $filename) use ($image) {
+            ->andReturnUsing(static function (string $filename) use ($image, $content) {
                 Assert::true(file_exists($filename));
-                Assert::same('... image content ...', file_get_contents($filename));
+                Assert::same($content, file_get_contents($filename));
 
                 return $image;
             });
 
         $filesystem = $this->createFilesystem([
-            'var/www/file' => '... image content ...',
+            'var/www/file' => $content,
         ]);
 
         $resourceFactory = new ResourceFactory($filesystem, $imageManager, $modifierFacade, $this->createConfig());
@@ -272,9 +279,10 @@ final class ResourceFactoryTest extends TestCase
         $handle = fopen(__DIR__ . '/../resources/images/logo.png', 'r+');
         $stream = new Stream($handle);
 
+        # the file at the uri of the stream is checked and decoded
         $imageManager->shouldReceive('make')
             ->once()
-            ->with($stream)
+            ->with(__DIR__ . '/../resources/images/logo.png')
             ->andReturn($image);
 
         try {

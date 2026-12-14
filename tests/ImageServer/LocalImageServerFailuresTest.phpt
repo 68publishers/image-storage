@@ -33,6 +33,7 @@ use SixtyEightPublishers\ImageStorage\Exception\ModifierException;
 use SixtyEightPublishers\ImageStorage\Exception\ResponseException;
 use SixtyEightPublishers\ImageStorage\Exception\SignatureException;
 use SixtyEightPublishers\ImageStorage\Exception\UnreadableImageSizeException;
+use SixtyEightPublishers\ImageStorage\Exception\UnsupportedImageTypeException;
 use SixtyEightPublishers\ImageStorage\ImageServer\LocalImageServer;
 use SixtyEightPublishers\ImageStorage\ImageServer\RequestInterface;
 use SixtyEightPublishers\ImageStorage\ImageServer\ResponseFactoryInterface;
@@ -92,6 +93,7 @@ final class LocalImageServerFailuresTest extends TestCase
             'unsupported extension' => [PathInfoException::unsupportedExtension('<b>'), 400, 'Bad request.'],
             'image over the limits' => [new ImageLimitExceededException('path/image.png', ImageLimitExceededException::LIMIT_WIDTH, 65535, 5000), 400, 'Bad request.'],
             'image with an unreadable size' => [new UnreadableImageSizeException('path/image.png'), 400, 'Bad request.'],
+            'image of an unsupported type' => [new UnsupportedImageTypeException('path/image.png', 'image/bmp'), 400, 'Bad request.'],
             'invalid signature' => [new SignatureException('Request contains invalid signature.'), 403, 'Forbidden.'],
             'undecodable image' => [new FilesystemException('Unable to create image "<script>alert(1)</script>".'), 500, 'Internal server error.'],
             'error' => [new DivisionByZeroError('Division by zero'), 500, 'Internal server error.'],
@@ -333,7 +335,8 @@ final class LocalImageServerFailuresTest extends TestCase
 
         Assert::same('image', $response->type);
         # a process that dies during the generation leaves it
-        Assert::match('pending 1 ' . $this->createSourceRevision($filesystem) . ' %d%', (string) $markerDuringGeneration);
+        # the token tells this generation from another one
+        Assert::match('pending 1 ' . $this->createSourceRevision($filesystem) . ' %d% %h%', (string) $markerDuringGeneration);
         Assert::false($filesystem->fileExists(self::MARKER));
     }
 
@@ -362,7 +365,7 @@ final class LocalImageServerFailuresTest extends TestCase
                 ->getImageResponse($this->createRequest());
 
             Assert::same('image', $response->type);
-            Assert::match('pending ' . $nextAttempt . ' ' . $revision . ' %d%', (string) $markerDuringGeneration);
+            Assert::match('pending ' . $nextAttempt . ' ' . $revision . ' %d% %h%', (string) $markerDuringGeneration);
             Assert::false($filesystem->fileExists(self::MARKER));
 
             return;
@@ -387,6 +390,114 @@ final class LocalImageServerFailuresTest extends TestCase
             'second attempt younger than the lock' => [2, 10, 2],
             'second attempt older than the lock' => [2, 100, null],
             'second attempt expired' => [2, 40 + 3600, 1],
+        ];
+    }
+
+    public function testPendingMarkerWithoutLockShouldKeepItsTime(): void
+    {
+        # without a lock every request sees a young marker of a generation that may have died: refreshing its time would
+        # make it young for ever, so it keeps the time and the next attempt comes after the lock time
+        $filesystem = $this->createLocalFilesystem();
+        $revision = $this->createSourceRevision($filesystem);
+        $time = time() - 10;
+        $filesystem->write(self::MARKER, 'pending 1 ' . $revision . ' ' . $time . ' 0123456789abcdef');
+
+        $imageStorage = $this->createImageStorage($filesystem);
+        $markerDuringGeneration = null;
+        $imageStorage->shouldReceive('createResource')->once()->andReturnUsing(static function () use ($filesystem, &$markerDuringGeneration): never {
+            $markerDuringGeneration = $filesystem->read(self::MARKER);
+
+            throw new FilesystemException('Unable to write.');
+        });
+
+        $this->requestError($this->createServer($imageStorage, failedVariantTtl: 3600));
+
+        Assert::match('pending 1 ' . $revision . ' ' . $time . ' %h%', (string) $markerDuringGeneration);
+    }
+
+    /**
+     * @dataProvider getPendingMarkersUnderLockData
+     */
+    public function testPendingMarkerFoundUnderLockShouldBeEndedAttempt(int $attempt, ?int $nextAttempt): void
+    {
+        # a lock store releases the lock of a process that died (flock, semaphore, PostgreSQL): the marker is young,
+        # but nobody generates the variant any more
+        $filesystem = $this->createLocalFilesystem();
+        $revision = $this->createSourceRevision($filesystem);
+        $filesystem->write(self::MARKER, 'pending ' . $attempt . ' ' . $revision . ' ' . (time() - 1) . ' 0123456789abcdef');
+
+        $imageStorage = $this->createImageStorage($filesystem);
+        $lockFactory = new LockFactory(new InMemoryStore());
+
+        if (null === $nextAttempt) {
+            $imageStorage->shouldNotReceive('createResource');
+
+            Assert::same(500, $this->requestError($this->createServer($imageStorage, failedVariantTtl: 3600, lockFactory: $lockFactory))->getHttpCode());
+
+            return;
+        }
+
+        $resource = Mockery::mock(ResourceInterface::class);
+        $markerDuringGeneration = null;
+        $imageStorage->shouldReceive('createResource')->once()->andReturnUsing(static function () use ($filesystem, $resource, &$markerDuringGeneration): ResourceInterface {
+            $markerDuringGeneration = $filesystem->read(self::MARKER);
+
+            return $resource;
+        });
+        $imageStorage->shouldReceive('save')->once()->with($resource)->andReturn(self::VARIANT);
+
+        $response = $this->createServer($imageStorage, failedVariantTtl: 3600, responseFactory: $this->expectImageResponse(), lockFactory: $lockFactory)
+            ->getImageResponse($this->createRequest());
+
+        Assert::same('image', $response->type);
+        Assert::match('pending ' . $nextAttempt . ' ' . $revision . ' %d% %h%', (string) $markerDuringGeneration);
+    }
+
+    public function getPendingMarkersUnderLockData(): array
+    {
+        return [
+            'first attempt' => [1, 2],
+            'last attempt' => [2, null],
+        ];
+    }
+
+    /**
+     * @dataProvider getEndsOfGenerationData
+     */
+    public function testMarkerOfAnotherGenerationShouldNotBeReplaced(bool $success, ?Throwable $failure): void
+    {
+        # a generation that outlived its lock ends while another generation runs: the marker of the other one stays
+        $filesystem = $this->createFilesystem();
+        $other = 'pending 2 ' . $this->createSourceRevision($filesystem) . ' ' . time() . ' fedcba9876543210';
+        $imageStorage = $this->createImageStorage($filesystem);
+        $resource = Mockery::mock(ResourceInterface::class);
+
+        $imageStorage->shouldReceive('createResource')->once()->andReturnUsing(static function () use ($filesystem, $other, $resource, $failure): ResourceInterface {
+            $filesystem->write(self::MARKER, $other);
+
+            if (null !== $failure) {
+                throw $failure;
+            }
+
+            return $resource;
+        });
+
+        if ($success) {
+            $imageStorage->shouldReceive('save')->once()->with($resource)->andReturn(self::VARIANT);
+            $this->createServer($imageStorage, failedVariantTtl: 3600, responseFactory: $this->expectImageResponse())->getImageResponse($this->createRequest());
+        } else {
+            $this->requestError($this->createServer($imageStorage, failedVariantTtl: 3600));
+        }
+
+        Assert::same($other, $filesystem->read(self::MARKER));
+    }
+
+    public function getEndsOfGenerationData(): array
+    {
+        return [
+            'success' => [true, null],
+            'transient failure' => [false, new FilesystemException('Unable to write.')],
+            'permanent failure' => [false, $this->createDecodingException(new ImagickException('insufficient image data in file', 425))],
         ];
     }
 

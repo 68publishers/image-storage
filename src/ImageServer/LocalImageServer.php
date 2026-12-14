@@ -20,6 +20,7 @@ use SixtyEightPublishers\ImageStorage\Exception\ModifierException;
 use SixtyEightPublishers\ImageStorage\Exception\ResponseException;
 use SixtyEightPublishers\ImageStorage\Exception\SignatureException;
 use SixtyEightPublishers\ImageStorage\Exception\UnreadableImageSizeException;
+use SixtyEightPublishers\ImageStorage\Exception\UnsupportedImageTypeException;
 use SixtyEightPublishers\ImageStorage\ImageStorageInterface;
 use SixtyEightPublishers\ImageStorage\PathInfoInterface;
 use SixtyEightPublishers\ImageStorage\Persistence\ImagePersisterInterface;
@@ -29,6 +30,7 @@ use Symfony\Component\Lock\LockInterface;
 use Throwable;
 use function array_slice;
 use function assert;
+use function bin2hex;
 use function count;
 use function explode;
 use function implode;
@@ -36,6 +38,7 @@ use function is_string;
 use function ltrim;
 use function max;
 use function microtime;
+use function random_bytes;
 use function sprintf;
 use function str_starts_with;
 use function strlen;
@@ -180,7 +183,7 @@ final class LocalImageServer implements ImageServerInterface
             return $pathInfo->getPath();
         }
 
-        $attempt = $this->assertNotFailedRecently($pathInfo);
+        [$attempt, $pendingSince] = $this->assertNotFailedRecently($pathInfo, false);
 
         $lock = $this->acquireLock($pathInfo);
 
@@ -191,34 +194,37 @@ final class LocalImageServer implements ImageServerInterface
                     return $pathInfo->getPath();
                 }
 
-                $attempt = $this->assertNotFailedRecently($pathInfo);
+                [$attempt, $pendingSince] = $this->assertNotFailedRecently($pathInfo, true);
             }
 
             # before the copy, a source replaced meanwhile must not be marked by a failure of the previous one
             $sourceRevision = 0 < $this->failedVariantTtl ? $this->getSourceRevision($pathInfo) : '';
 
-            $this->writeMarker($pathInfo, self::PENDING_MARKER . ' ' . $attempt, $sourceRevision);
+            # the token tells the marker of this generation from a marker of another one written meanwhile
+            $pending = self::PENDING_MARKER . ' ' . $attempt . ' ' . $sourceRevision . ' ' . ($pendingSince ?? time()) . ' ' . bin2hex(random_bytes(8));
+
+            $this->writeMarker($pathInfo, $pending);
 
             try {
                 $path = $this->imageStorage->save(
                     $this->imageStorage->createResource($pathInfo),
                 );
             } catch (FileNotFoundException $e) {
-                $this->deleteMarker($pathInfo);
+                $this->deleteMarker($pathInfo, $pending);
 
                 throw $e;
             } catch (Throwable $e) {
                 # only a failure that repeats (invalid input, an undecodable source), not e.g. a failed write
                 if ($this->isPermanentFailure($e)) {
-                    $this->writeMarker($pathInfo, (string) $this->getHttpCode($e), $sourceRevision);
+                    $this->replaceMarker($pathInfo, $pending, $this->getHttpCode($e) . ' ' . $sourceRevision . ' ' . time());
                 } else {
-                    $this->deleteMarker($pathInfo);
+                    $this->deleteMarker($pathInfo, $pending);
                 }
 
                 throw $e;
             }
 
-            $this->deleteMarker($pathInfo);
+            $this->deleteMarker($pathInfo, $pending);
 
             return $path;
         } finally {
@@ -258,16 +264,20 @@ final class LocalImageServer implements ImageServerInterface
     /**
      * The marker is a file in the cache filesystem, so it is shared by all instances and deleted with the variants.
      *
-     * @return int the number of the attempt of the generation (the pending marker keeps it)
+     * @param bool $lockHeld the lock of the variant is held: a pending generation ended (its process died and the lock store
+     *                       released its lock, or its lock expired)
+     *
+     * @return array{int, int|null} the number of the attempt of the generation (the pending marker keeps it), and the time
+     *                              the pending marker keeps (a generation that may still run without a lock), null for now
      *
      * @throws ResponseException
      *
      * @phpstan-impure
      */
-    private function assertNotFailedRecently(PathInfoInterface $pathInfo): int
+    private function assertNotFailedRecently(PathInfoInterface $pathInfo, bool $lockHeld): array
     {
         if (0 >= $this->failedVariantTtl) {
-            return 1;
+            return [1, null];
         }
 
         $markerPath = $this->getFailedMarkerPath($pathInfo);
@@ -275,13 +285,14 @@ final class LocalImageServer implements ImageServerInterface
 
         try {
             if (!$filesystem->fileExists($markerPath)) {
-                return 1;
+                return [1, null];
             }
 
-            # "<HTTP code> <revision of the source> <time>", or "pending <attempt> <revision> <time>" while a request generates
-            # the variant; the age comes from the same read as the state (another request may replace the marker meanwhile),
-            # a marker of 2.1.0 has no time, the time of the file is used then
-            $marker = explode(' ', $filesystem->read($markerPath));
+            # "<HTTP code> <revision of the source> <time>", or "pending <attempt> <revision> <time> <token>" while a request
+            # generates the variant; the age comes from the same read as the state (another request may replace the marker
+            # meanwhile), a marker of 2.1.0 has no time, the time of the file is used then
+            $content = $filesystem->read($markerPath);
+            $marker = explode(' ', $content);
             $pending = self::PENDING_MARKER === $marker[0];
             $fields = $pending ? array_slice($marker, 2) : array_slice($marker, 1);
             $revision = $fields[0] ?? '';
@@ -290,35 +301,36 @@ final class LocalImageServer implements ImageServerInterface
 
             # the source was replaced after the failure, e.g. while the failed request was running
             if ($revision !== $this->getSourceRevision($pathInfo)) {
-                $filesystem->delete($markerPath);
+                $this->deleteMarker($pathInfo, $content);
 
-                return 1;
+                return [1, null];
             }
 
             if ($pending) {
                 $attempt = max(1, (int) ($marker[1] ?? 1));
 
-                # a generation still running (it can't take longer than the lock), the lock decides
-                if ($age < $this->getLockTtl()) {
-                    return $attempt;
+                # a generation that may still run (it can't take longer than the lock): the lock decides, without a lock
+                # the marker keeps its time, so a generation that died is not taken for a running one by every request
+                if ($age < $this->getLockTtl() && !$lockHeld) {
+                    return [$attempt, time() - $age];
                 }
 
-                # older than the lock: the process died (memory, time limit) or the generation is slower than the lock,
-                # another attempt; after the last one it counts as failed since the lock expired
+                # older than the lock or its lock is gone: the process died (memory, time limit) or the generation is slower
+                # than the lock, another attempt; after the last one it counts as failed since the lock expired
                 if (self::MAX_ATTEMPTS > $attempt) {
-                    return $attempt + 1;
+                    return [$attempt + 1, null];
                 }
 
                 $age -= $this->getLockTtl();
             }
 
             if ($age >= $this->failedVariantTtl) {
-                return 1;
+                return [1, null];
             }
 
             $code = 400 === (int) $marker[0] ? 400 : 500;
         } catch (LeagueFilesystemException) {
-            return 1;
+            return [1, null];
         }
 
         throw new ResponseException(self::MESSAGES[$code], $code, new InvalidStateException(sprintf(
@@ -327,25 +339,41 @@ final class LocalImageServer implements ImageServerInterface
         )), expected: true);
     }
 
-    /**
-     * @param string $state an HTTP code of the failure or PENDING_MARKER
-     */
-    private function writeMarker(PathInfoInterface $pathInfo, string $state, string $sourceRevision): void
+    private function writeMarker(PathInfoInterface $pathInfo, string $content): void
     {
         if (0 >= $this->failedVariantTtl) {
             return;
         }
 
         try {
-            $this->imageStorage->getFilesystem()->write($this->getFailedMarkerPath($pathInfo), $state . ' ' . $sourceRevision . ' ' . time());
+            $this->imageStorage->getFilesystem()->write($this->getFailedMarkerPath($pathInfo), $content);
         } catch (LeagueFilesystemException) {
             # the original error is more important
         }
     }
 
-    private function deleteMarker(PathInfoInterface $pathInfo): void
+    /**
+     * Replaces the marker only if it is still the expected one (the marker of this generation) or there is none:
+     * a generation that outlived its lock must not overwrite the marker of a newer one.
+     *
+     * A read and a write are not atomic (the filesystems have no conditional write), a marker written in between is lost;
+     * that takes a generation slower than the lock and costs one more attempt at most.
+     */
+    private function replaceMarker(PathInfoInterface $pathInfo, string $expected, string $content): void
     {
-        if (0 >= $this->failedVariantTtl) {
+        $current = $this->readMarker($pathInfo);
+
+        if (null === $current || $expected === $current) {
+            $this->writeMarker($pathInfo, $content);
+        }
+    }
+
+    /**
+     * Deletes the marker only if it is still the expected one, see replaceMarker().
+     */
+    private function deleteMarker(PathInfoInterface $pathInfo, string $expected): void
+    {
+        if (0 >= $this->failedVariantTtl || $expected !== $this->readMarker($pathInfo)) {
             return;
         }
 
@@ -353,6 +381,22 @@ final class LocalImageServer implements ImageServerInterface
             $this->imageStorage->getFilesystem()->delete($this->getFailedMarkerPath($pathInfo));
         } catch (LeagueFilesystemException) {
             # an expired marker is ignored anyway
+        }
+    }
+
+    private function readMarker(PathInfoInterface $pathInfo): ?string
+    {
+        if (0 >= $this->failedVariantTtl) {
+            return null;
+        }
+
+        $markerPath = $this->getFailedMarkerPath($pathInfo);
+        $filesystem = $this->imageStorage->getFilesystem();
+
+        try {
+            return $filesystem->fileExists($markerPath) ? $filesystem->read($markerPath) : null;
+        } catch (LeagueFilesystemException) {
+            return null;
         }
     }
 
@@ -430,12 +474,13 @@ final class LocalImageServer implements ImageServerInterface
         return match (true) {
             $e instanceof FileNotFoundException => 404,
             $e instanceof SignatureException => 403,
-            # invalid input from the URL or an image over the limits
+            # invalid input from the URL, an image over the limits or of an unsupported type
             $e instanceof InvalidArgumentException,
             $e instanceof ModifierException,
             $e instanceof PathInfoException,
             $e instanceof ImageLimitExceededException,
-            $e instanceof UnreadableImageSizeException => 400,
+            $e instanceof UnreadableImageSizeException,
+            $e instanceof UnsupportedImageTypeException => 400,
             default => 500,
         };
     }
