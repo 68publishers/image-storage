@@ -6,7 +6,9 @@ namespace SixtyEightPublishers\ImageStorage\Resource;
 
 use Imagick;
 use ImagickException;
+use ImagickPixel;
 use Intervention\Image\Exception\ImageException;
+use Intervention\Image\Exception\NotReadableException;
 use Intervention\Image\Image;
 use Intervention\Image\ImageManager;
 use League\Flysystem\FilesystemException as LeagueFilesystemException;
@@ -26,6 +28,8 @@ use SixtyEightPublishers\ImageStorage\Config\Config;
 use SixtyEightPublishers\ImageStorage\Config\ImageLimits;
 use SixtyEightPublishers\ImageStorage\Exception\ImageLimitExceededException;
 use SixtyEightPublishers\ImageStorage\Exception\UnreadableImageSizeException;
+use SixtyEightPublishers\ImageStorage\Exception\UnsupportedImageTypeException;
+use SixtyEightPublishers\ImageStorage\Helper\SupportedType;
 use SixtyEightPublishers\ImageStorage\Modifier\Facade\ModifierFacadeInterface;
 use SixtyEightPublishers\ImageStorage\PathInfoInterface as ImagePathInfoInterface;
 use SixtyEightPublishers\ImageStorage\Persistence\ImagePersisterInterface;
@@ -45,15 +49,15 @@ use function fopen;
 use function fwrite;
 use function get_debug_type;
 use function getimagesize;
+use function image_type_to_extension;
 use function implode;
 use function is_file;
 use function is_string;
 use function max;
 use function parse_url;
 use function sprintf;
-use function str_starts_with;
+use function strtoupper;
 use function stream_context_create;
-use function substr;
 use function sys_get_temp_dir;
 use function tempnam;
 use function unlink;
@@ -207,7 +211,7 @@ final class ResourceFactory implements ResourceFactoryInterface
                 pathInfo: $pathInfo,
                 image: $this->makeImage(
                     # the checked file is decoded, a decorated stream could contain other bytes
-                    source: $this->hasLimits() ? $uri : $stream,
+                    source: $uri,
                     location: $uri,
                     filename: $uri,
                 ),
@@ -327,9 +331,17 @@ final class ResourceFactory implements ResourceFactoryInterface
      */
     private function makeImage(mixed $source, string $location, string $filename): Image
     {
-        $this->assertLimits($filename, $location);
+        $type = $this->assertImage($filename, $location);
 
         try {
+            # ImageMagick chooses its coder by the content, also by bytes inside a segment of a JPEG: the type PHP detected is read
+            if (null !== $type && (new DriverDetector())->isImagick($this->imageManager)) {
+                $image = $this->imageManager->make($this->readImagick($filename, $location, $type));
+                $image->setFileInfoFromPath($filename);
+
+                return $image;
+            }
+
             return $this->imageManager->make($source);
         } catch (ImageException $e) {
             throw new FilesystemException(
@@ -343,6 +355,59 @@ final class ResourceFactory implements ResourceFactoryInterface
         }
     }
 
+    /**
+     * The content of a local file must be of a supported type (whatever the extension of the path says), and within the limits.
+     * A source that is not a local file (a data URI or the content itself, allowed without limits only) can not be checked.
+     *
+     * @return int|null the type of the image (IMAGETYPE_*), null for a source that is not a local file
+     *
+     * @throws ImageLimitExceededException
+     * @throws UnreadableImageSizeException
+     * @throws UnsupportedImageTypeException
+     */
+    private function assertImage(string $filename, string $location): ?int
+    {
+        if (!@is_file($filename)) {
+            return null;
+        }
+
+        $size = @getimagesize($filename);
+
+        if (false === $size) {
+            throw new UnreadableImageSizeException($location);
+        }
+
+        if (!SupportedType::isTypeSupported($size['mime'])) {
+            throw new UnsupportedImageTypeException($location, $size['mime']);
+        }
+
+        $this->assertLimits($filename, $location, $size);
+
+        return $size[2];
+    }
+
+    /**
+     * Reads the image as the Imagick decoder of Intervention does, in the given format only.
+     *
+     * @throws NotReadableException
+     */
+    private function readImagick(string $filename, string $location, int $type): Imagick
+    {
+        $imagick = new Imagick();
+
+        try {
+            $imagick->setBackgroundColor(new ImagickPixel('transparent'));
+            # a format set before the read applies to a blob only (a file or a file handle is detected by the content again)
+            $imagick->setFormat(strtoupper((string) image_type_to_extension($type, false)));
+            $imagick->readImageBlob((string) @file_get_contents($filename));
+            $imagick->setImageType(defined(Imagick::class . '::IMGTYPE_TRUECOLORALPHA') ? Imagick::IMGTYPE_TRUECOLORALPHA : Imagick::IMGTYPE_TRUECOLORMATTE);
+        } catch (ImagickException $e) {
+            throw new NotReadableException(sprintf('Unable to read image from path (%s).', $location), 0, $e);
+        }
+
+        return $imagick;
+    }
+
     private function hasLimits(): bool
     {
         $limits = $this->limits;
@@ -354,40 +419,33 @@ final class ResourceFactory implements ResourceFactoryInterface
      * Reads only the header (and frame headers), a decoded image could exhaust the memory before any limit applies.
      * The size of a JPEG frame is read also as libjpeg reads it, the bigger of both sizes is checked.
      *
+     * @param array{0: int, 1: int, 2: int, mime: string} $size the result of getimagesize()
+     *
      * @throws ImageLimitExceededException
      * @throws UnreadableImageSizeException
      */
-    private function assertLimits(string $filename, string $location): void
+    private function assertLimits(string $filename, string $location, array $size): void
     {
         $limits = $this->limits;
 
         # each limit is optional, nothing to check without them (the same as without limits)
-        if (null === $limits || !$this->hasLimits() || !@is_file($filename)) {
-            return;
-        }
-
-        $size = @getimagesize($filename);
-
-        if (false === $size) {
-            # an image by its signature with a header PHP can't read would be decoded without any check of its size
-            if ($this->hasImageSignature($filename)) {
-                throw new UnreadableImageSizeException($location);
-            }
-
-            # not an image known to PHP, the decoder reports it
+        if (null === $limits || !$this->hasLimits()) {
             return;
         }
 
         [$width, $height] = $size;
 
-        # GD and ImageMagick decode the frame libjpeg finds, getimagesize() can read another one (a decoy behind "FF 00")
+        # GD and ImageMagick decode the frame libjpeg finds, getimagesize() can read another one
         if (IMAGETYPE_JPEG === $size[2]) {
             $frameSize = JpegFrameReader::read($filename);
 
-            if (null !== $frameSize) {
-                $width = max($width, $frameSize[0]);
-                $height = max($height, $frameSize[1]);
+            # libjpeg refuses such a file too (no frame before the scan, a marker it doesn't accept, the end of the file)
+            if (null === $frameSize) {
+                throw new UnreadableImageSizeException($location);
             }
+
+            $width = max($width, $frameSize[0]);
+            $height = max($height, $frameSize[1]);
         }
 
         $frames = 1;
@@ -395,7 +453,7 @@ final class ResourceFactory implements ResourceFactoryInterface
 
         # GD decodes the first frame only, ImageMagick all frames, each in its own size (can be bigger than the GIF screen)
         if ((new DriverDetector())->isImagick($this->imageManager)) {
-            $ping = $this->pingFrames($filename, $location, $limits);
+            $ping = $this->pingFrames($filename, $location, $limits, $size[2]);
 
             if (null !== $ping) {
                 [$frames, $frameSizes] = $ping;
@@ -428,24 +486,6 @@ final class ResourceFactory implements ResourceFactoryInterface
     }
 
     /**
-     * The formats getimagesize() reads (JPEG, PNG, GIF, WebP), recognized by the first bytes.
-     */
-    private function hasImageSignature(string $filename): bool
-    {
-        $header = @file_get_contents($filename, false, null, 0, 12);
-
-        if (false === $header) {
-            return false;
-        }
-
-        return str_starts_with($header, "\xFF\xD8\xFF")
-            || str_starts_with($header, "\x89PNG\r\n\x1A\n")
-            || str_starts_with($header, 'GIF87a')
-            || str_starts_with($header, 'GIF89a')
-            || (str_starts_with($header, 'RIFF') && 'WEBP' === substr($header, 8, 4));
-    }
-
-    /**
      * Pinging reads the headers of all frames, no pixels. The width, height and area resource limits of the process would fail it
      * before the size is known, so they are lifted for the ping and restored.
      *
@@ -457,11 +497,11 @@ final class ResourceFactory implements ResourceFactoryInterface
      *
      * @throws ImageLimitExceededException
      */
-    private function pingFrames(string $filename, string $location, ImageLimits $limits): ?array
+    private function pingFrames(string $filename, string $location, ImageLimits $limits, int $imageType): ?array
     {
-        $handle = @fopen($filename, 'rb');
+        $content = @file_get_contents($filename);
 
-        if (false === $handle) {
+        if (false === $content) {
             return null;
         }
 
@@ -491,8 +531,9 @@ final class ResourceFactory implements ResourceFactoryInterface
         $imagick = new Imagick();
 
         try {
-            # a file handle, so ImageMagick does not interpret a format prefix or a frame suffix in the filename
-            $imagick->pingImageFile($handle);
+            # in the format PHP detected (a format set before the read applies to a blob only), the same as the decoder
+            $imagick->setFormat(strtoupper((string) image_type_to_extension($imageType, false)));
+            $imagick->pingImageBlob($content);
             $frames = $imagick->getNumberImages();
 
             if (0 >= $frames) {
@@ -527,7 +568,6 @@ final class ResourceFactory implements ResourceFactoryInterface
             return null;
         } finally {
             $imagick->clear();
-            fclose($handle);
 
             foreach ($savedLimits as $type => $limit) {
                 Imagick::setResourceLimit($type, $this->toResourceLimit($limit));

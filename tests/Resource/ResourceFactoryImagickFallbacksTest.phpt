@@ -78,12 +78,13 @@ final class ResourceFactoryImagickFallbacksTest extends TestCase
      */
     public function testErrorOfPingShouldBeReported(ImagickException $pingException, ?string $exceptionClass, ?string $limit): void
     {
-        uopz_set_return(Imagick::class, 'pingImageFile', static function () use ($pingException): void {
+        uopz_set_return(Imagick::class, 'pingImageBlob', static function () use ($pingException): void {
             throw $pingException;
         }, true);
 
         try {
             $image = Mockery::mock(Image::class);
+            $image->shouldReceive('setFileInfoFromPath')->zeroOrMoreTimes();
             $imageManager = Mockery::mock(ImageManager::class);
             $imageManager->config = ['driver' => 'imagick'];
             $resourceFactory = $this->createResourceFactory($imageManager, (new TestImages())->animatedGif(3), new ImageLimits(maxFrames: 100));
@@ -111,7 +112,7 @@ final class ResourceFactoryImagickFallbacksTest extends TestCase
                 Assert::same($pingException, $exception->getPrevious());
             }
         } finally {
-            uopz_unset_return(Imagick::class, 'pingImageFile');
+            uopz_unset_return(Imagick::class, 'pingImageBlob');
         }
     }
 

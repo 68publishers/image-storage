@@ -9,6 +9,8 @@ use GuzzleHttp\Psr7\LimitStream;
 use GuzzleHttp\Psr7\NoSeekStream;
 use GuzzleHttp\Psr7\Stream;
 use GuzzleHttp\Psr7\Utils;
+use Imagick;
+use Intervention\Image\Exception\NotReadableException;
 use Intervention\Image\Image;
 use Intervention\Image\ImageManager;
 use League\Flysystem\Filesystem;
@@ -25,6 +27,7 @@ use SixtyEightPublishers\ImageStorage\Config\Config;
 use SixtyEightPublishers\ImageStorage\Config\ImageLimits;
 use SixtyEightPublishers\ImageStorage\Exception\ImageLimitExceededException;
 use SixtyEightPublishers\ImageStorage\Exception\UnreadableImageSizeException;
+use SixtyEightPublishers\ImageStorage\Exception\UnsupportedImageTypeException;
 use SixtyEightPublishers\ImageStorage\Modifier\Facade\ModifierFacadeInterface;
 use SixtyEightPublishers\ImageStorage\Resource\ResourceFactory;
 use SixtyEightPublishers\ImageStorage\Tests\Fixtures\TestImages;
@@ -40,8 +43,12 @@ use function glob;
 use function microtime;
 use function mkdir;
 use function putenv;
+use function pack;
 use function register_shutdown_function;
+use function str_repeat;
 use function rmdir;
+use function strlen;
+use function substr;
 use function sys_get_temp_dir;
 use function tempnam;
 use function uniqid;
@@ -115,6 +122,13 @@ final class ResourceFactoryLimitsTest extends TestCase
             'JPEG with a decoy frame, pixels (GD)' => ['gd', $images->jpegWithDecoyFrame(5000, 5000), 'max_pixels', 25_000_000, 24_999_999, ['maxPixels' => 24_999_999]],
             'JPEG with a decoy frame (Imagick)' => ['imagick', $images->jpegWithDecoyFrame(20000, 200), 'max_width', 20000, 5000],
             'JPEG with a decoy frame without max_frames (Imagick)' => ['imagick', $images->jpegWithDecoyFrame(20000, 200), 'max_width', 20000, 5000, ['maxFrames' => null]],
+            # libjpeg skips no data of APPn, COM and DNL with a length below 2 and reads on
+            'JPEG with a decoy frame behind an empty APP0 (GD)' => ['gd', $images->jpegWithDecoyFrameBehindEmptySegment(20000, 200), 'max_width', 20000, 5000],
+            'JPEG with a decoy frame behind APP0 of length 1 (GD)' => ['gd', $images->jpegWithDecoyFrameBehindEmptySegment(20000, 200, 0xE0, 1), 'max_width', 20000, 5000],
+            'JPEG with a decoy frame behind an empty APP1 (GD)' => ['gd', $images->jpegWithDecoyFrameBehindEmptySegment(20000, 200, 0xE1), 'max_width', 20000, 5000],
+            'JPEG with a decoy frame behind an empty COM (GD)' => ['gd', $images->jpegWithDecoyFrameBehindEmptySegment(20000, 200, 0xFE), 'max_width', 20000, 5000],
+            'JPEG with a decoy frame behind an empty DNL (GD)' => ['gd', $images->jpegWithDecoyFrameBehindEmptySegment(200, 20000, 0xDC), 'max_height', 20000, 5000],
+            'JPEG with a decoy frame behind an empty APP0 without max_frames (Imagick)' => ['imagick', $images->jpegWithDecoyFrameBehindEmptySegment(20000, 200), 'max_width', 20000, 5000, ['maxFrames' => null]],
         ];
     }
 
@@ -123,12 +137,13 @@ final class ResourceFactoryLimitsTest extends TestCase
      */
     public function testImageWithinLimitsShouldBeDecoded(string $driver, string $content, array $limits = []): void
     {
-        $image = Mockery::mock(Image::class);
+        $image = $this->createImage();
         $imageManager = $this->createImageManager($driver);
 
         $imageManager->shouldReceive('make')
             ->once()
-            ->with(Mockery::type('string'))
+            # ImageMagick gets the image read in the format PHP detected
+            ->with('gd' === $driver ? Mockery::type('string') : Mockery::type(Imagick::class))
             ->andReturn($image);
 
         $resourceFactory = $this->createResourceFactory($imageManager, $content, limits: $limits);
@@ -146,13 +161,13 @@ final class ResourceFactoryLimitsTest extends TestCase
             'max pixels' => ['imagick', $images->animatedGif(50), ['maxPixels' => 50]],
             # GD decodes the first frame only
             'frames are not counted for GD' => ['gd', $images->animatedGif(500)],
-            # the decoder reports it as before
-            'not an image' => ['imagick', '... not an image ...'],
             'JPEG within limits' => ['gd', $images->jpegHeader(5000, 5000)],
             # the bigger size is checked, a different size within the limits is not refused
             'JPEG with a decoy frame within limits' => ['gd', $images->jpegWithDecoyFrame(4000, 200)],
             # a frame header in APP1 (a thumbnail in EXIF) is skipped by its length
             'JPEG with a frame in APP1' => ['gd', $images->jpegWithFrameInApp1(100, 100, 20000, 20000)],
+            'JPEG (Imagick)' => ['imagick', $images->image('jpeg')],
+            'PNG (68publishers Imagick)' => ['68publishers.imagick', $images->image('png')],
         ];
     }
 
@@ -169,7 +184,7 @@ final class ResourceFactoryLimitsTest extends TestCase
         $exception = Assert::exception(
             fn () => $resourceFactory->createResource($this->createPathInfo()),
             UnreadableImageSizeException::class,
-            'Unable to read the size of the image "var/www/image" from its header, the image limits can not be checked.',
+            'Unable to read the type and the size of the image "var/www/image" from its header.',
         );
         assert($exception instanceof UnreadableImageSizeException);
 
@@ -184,11 +199,77 @@ final class ResourceFactoryLimitsTest extends TestCase
     }
 
     /**
+     * @dataProvider getUncheckableImagesData
+     */
+    public function testImageThatIsNotSupportedShouldNotBeDecodedAlsoWithoutLimits(string $driver, string $content, string $exception, bool $recommended): void
+    {
+        $imageManager = $this->createImageManager($driver);
+        $imageManager->shouldNotReceive('make');
+
+        $created = Assert::exception(
+            fn () => $this->createResourceFactory($imageManager, $content, recommended: $recommended)->createResource($this->createPathInfo()),
+            $exception,
+        );
+
+        # existing catch blocks of the exception thrown for undecodable images still work
+        Assert::type(FilesystemException::class, $created);
+    }
+
+    public function getUncheckableImagesData(): array
+    {
+        $images = new TestImages();
+        $data = [];
+
+        foreach ([true, false] as $recommended) {
+            $suffix = $recommended ? '' : ', without limits';
+
+            foreach ($this->getDriversData() as [$driver]) {
+                $data["not an image ($driver$suffix)"] = [$driver, '... not an image ...', UnreadableImageSizeException::class, $recommended];
+                $data["BMP ($driver$suffix)"] = [$driver, $images->bmpHeader(10, 10), UnsupportedImageTypeException::class, $recommended];
+            }
+
+            $data["unreadable header (gd$suffix)"] = ['gd', $images->pngWithUnreadableHeader(), UnreadableImageSizeException::class, $recommended];
+            # libjpeg needs only FF D8, PHP FF D8 FF
+            $data["JPEG with a byte other than FF after SOI (imagick$suffix)"] = ['imagick', "\xFF\xD8\x00" . substr($images->image('jpeg'), 2), UnreadableImageSizeException::class, $recommended];
+        }
+
+        return $data;
+    }
+
+    /**
+     * @dataProvider getJpegFramesRefusedByLibjpegData
+     */
+    public function testJpegWithoutFrameReadAsLibjpegReadsShouldNotBeDecoded(string $content): void
+    {
+        $imageManager = $this->createImageManager('gd');
+        $imageManager->shouldNotReceive('make');
+
+        Assert::exception(
+            fn () => $this->createResourceFactory($imageManager, $content)->createResource($this->createPathInfo()),
+            UnreadableImageSizeException::class,
+        );
+    }
+
+    public function getJpegFramesRefusedByLibjpegData(): array
+    {
+        $images = new TestImages();
+        $decoy = static fn (string $real): string => "\xFF\xD8\xFF\x00" . pack('n', strlen($real) + 2) . $real . substr($images->jpegHeader(8, 8), 2);
+
+        return [
+            # getimagesize() finds the frame after "FF 00", libjpeg refuses a DQT with a length below 2 before it
+            'DQT with a length below 2' => [$decoy("\xFF\xDB\x00\x01")],
+            'SOS before the frame' => [$decoy("\xFF\xDA\x00\x02")],
+            'EOI before the frame' => [$decoy("\xFF\xD9")],
+            'second SOI' => [$decoy("\xFF\xD8")],
+        ];
+    }
+
+    /**
      * @dataProvider getUnlimitedImagesData
      */
     public function testNothingShouldBeCheckedWithoutConfiguredLimits(string $driver, string $content): void
     {
-        $image = Mockery::mock(Image::class);
+        $image = $this->createImage();
         $imageManager = $this->createImageManager($driver);
 
         # the same as 2.0 without limits
@@ -204,11 +285,10 @@ final class ResourceFactoryLimitsTest extends TestCase
         $images = new TestImages();
 
         return [
-            'PNG 20000×20000' => ['imagick', $images->pngHeader(20000, 20000)],
+            'PNG 20000×20000' => ['gd', $images->pngHeader(20000, 20000)],
             'GIF 500 frames' => ['imagick', $images->animatedGif(500)],
             'GIF logical screen' => ['68publishers.imagick', $images->gifWithLogicalScreen(65535, 65535)],
             'JPEG with a decoy frame' => ['gd', $images->jpegWithDecoyFrame(20000, 20000)],
-            'unreadable size' => ['gd', $images->pngWithUnreadableHeader()],
         ];
     }
 
@@ -217,14 +297,14 @@ final class ResourceFactoryLimitsTest extends TestCase
      */
     public function testEachLimitShouldWorkIndependently(array $limits, string $content, ?string $exceededLimit): void
     {
-        $image = Mockery::mock(Image::class);
+        $image = $this->createImage();
         $imageManager = $this->createImageManager('imagick');
         $resourceFactory = $this->createResourceFactory($imageManager, $content, recommended: false, limits: $limits);
 
         if (null === $exceededLimit) {
-            $imageManager->shouldReceive('make')->once()->andReturn($image);
+            $imageManager->shouldReceive('make')->zeroOrMoreTimes()->andReturn($image);
 
-            Assert::same($image, $resourceFactory->createResource($this->createPathInfo())->getSource());
+            $this->assertDecoderReached(fn () => $resourceFactory->createResource($this->createPathInfo()));
 
             return;
         }
@@ -304,8 +384,8 @@ final class ResourceFactoryLimitsTest extends TestCase
 
         $imageManager->shouldReceive('make')
             ->once()
-            # without limits the stream is decoded, as before
-            ->with($recommended ? $filename : $stream)
+            # the type of the content is checked also without limits
+            ->with($filename)
             ->andReturn($image);
 
         $resource = $this->createResourceFactory($imageManager, '', recommended: $recommended)->createResourceFromPsrStream($this->createPathInfo(), $stream);
@@ -345,7 +425,7 @@ final class ResourceFactoryLimitsTest extends TestCase
 
     public function testImageWithManyFramesShouldBeCheckedQuicklyWithoutMaxFrames(): void
     {
-        $image = Mockery::mock(Image::class);
+        $image = $this->createImage();
         $imageManager = $this->createImageManager('imagick');
         $imageManager->shouldReceive('make')->once()->andReturn($image);
         $resourceFactory = $this->createResourceFactory($imageManager, $this->images->animatedGif(20_000), recommended: false, limits: ['maxWidth' => 5000, 'maxPixels' => 50_000_000]);
@@ -365,7 +445,7 @@ final class ResourceFactoryLimitsTest extends TestCase
 
         # 4294967295 × 4294967295 is more than PHP_INT_MAX
         $exception = Assert::exception(
-            fn () => $this->createResourceFactory($imageManager, $this->images->tiffHeader(4294967295, 4294967295), recommended: false, limits: ['maxPixels' => 1000])
+            fn () => $this->createResourceFactory($imageManager, $this->images->pngHeader(4294967295, 4294967295), recommended: false, limits: ['maxPixels' => 1000])
                 ->createResource($this->createPathInfo()),
             ImageLimitExceededException::class,
         );
@@ -442,8 +522,8 @@ final class ResourceFactoryLimitsTest extends TestCase
 
     public function testLimitsShouldNotBeCheckedWithoutLimits(): void
     {
-        $image = Mockery::mock(Image::class);
-        $imageManager = $this->createImageManager('imagick');
+        $image = $this->createImage();
+        $imageManager = $this->createImageManager('gd');
 
         $imageManager->shouldReceive('make')
             ->once()
@@ -459,6 +539,50 @@ final class ResourceFactoryLimitsTest extends TestCase
         Assert::same($image, $resourceFactory->createResource($this->createPathInfo())->getSource());
     }
 
+    /**
+     * @dataProvider getImagickDriversData
+     */
+    public function testImageMagickShouldReadTheFormatPhpDetected(string $driver): void
+    {
+        $image = $this->createImage();
+        $imageManager = $this->createImageManager($driver);
+
+        # a font for ImageMagick by its magic bytes at an offset, a 64×48 JPEG for PHP
+        $content = $this->images->jpegWithApp1("%!PS-AdobeFont-1.0: X 001\n" . str_repeat("\x00", 32));
+
+        $imageManager->shouldReceive('make')
+            ->once()
+            ->with(Mockery::on(static fn (mixed $imagick): bool => $imagick instanceof Imagick
+                && 'JPEG' === $imagick->getImageFormat() && 64 === $imagick->getImageWidth() && 48 === $imagick->getImageHeight()))
+            ->andReturn($image);
+
+        Assert::same($image, $this->createResourceFactory($imageManager, $content)->createResource($this->createPathInfo())->getSource());
+    }
+
+    /**
+     * @dataProvider getImagickDriversData
+     */
+    public function testImageMagickShouldNotDecodeOtherFormatThanPhpDetected(string $driver): void
+    {
+        $imageManager = $this->createImageManager($driver);
+        $imageManager->shouldNotReceive('make');
+
+        # a PNG with the signature of a JPEG: PHP reads a JPEG header, ImageMagick would read the PNG after it
+        $content = $this->images->jpegHeader(64, 48) . $this->images->image('png');
+
+        $exception = Assert::exception(
+            fn () => $this->createResourceFactory($imageManager, $content, recommended: false)->createResource($this->createPathInfo()),
+            FilesystemException::class,
+        );
+
+        Assert::type(NotReadableException::class, $exception->getPrevious());
+    }
+
+    public function getImagickDriversData(): array
+    {
+        return [['imagick'], ['68publishers.imagick']];
+    }
+
     protected function tearDown(): void
     {
         foreach ($this->files as $file) {
@@ -466,6 +590,26 @@ final class ResourceFactoryLimitsTest extends TestCase
         }
 
         Mockery::close();
+    }
+
+    /**
+     * The content passed the checks: a header-only fixture is either decoded by the mock or refused by the real ImageMagick read.
+     */
+    private function assertDecoderReached(callable $create): void
+    {
+        try {
+            $create();
+        } catch (FilesystemException $e) {
+            Assert::type(NotReadableException::class, $e->getPrevious());
+        }
+    }
+
+    private function createImage(): Image&MockInterface
+    {
+        $image = Mockery::mock(Image::class);
+        $image->shouldReceive('setFileInfoFromPath')->zeroOrMoreTimes();
+
+        return $image;
     }
 
     private function countTmpFiles(): int
