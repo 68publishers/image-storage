@@ -24,6 +24,7 @@ use SixtyEightPublishers\ImageStorage\Bridge\Intervention\Image\Imagick\Driver a
 use SixtyEightPublishers\ImageStorage\Config\Config;
 use SixtyEightPublishers\ImageStorage\Config\ImageLimits;
 use SixtyEightPublishers\ImageStorage\Exception\ImageLimitExceededException;
+use SixtyEightPublishers\ImageStorage\Exception\UnreadableImageSizeException;
 use SixtyEightPublishers\ImageStorage\Modifier\Facade\ModifierFacadeInterface;
 use SixtyEightPublishers\ImageStorage\Resource\ResourceFactory;
 use SixtyEightPublishers\ImageStorage\Tests\Fixtures\TestImages;
@@ -107,6 +108,13 @@ final class ResourceFactoryLimitsTest extends TestCase
             'frames + 1' => ['imagick', $images->animatedGif(101), 'max_frames', 101, 100],
             'frames × width × height' => ['imagick', $images->animatedGif(100, 4000, 200), 'max_pixels', 80_000_000, 50_000_000],
             'width × height (GD)' => ['gd', $images->pngHeader(5000, 5000), 'max_pixels', 25_000_000, 24_999_999, ['maxPixels' => 24_999_999]],
+            'JPEG 20000×20000 (GD)' => ['gd', $images->jpegHeader(20000, 20000), 'max_width', 20000, 5000],
+            # getimagesize() reads 8×8, libjpeg decodes the real frame
+            'JPEG with a decoy frame, width (GD)' => ['gd', $images->jpegWithDecoyFrame(20000, 200), 'max_width', 20000, 5000],
+            'JPEG with a decoy frame, height (GD)' => ['gd', $images->jpegWithDecoyFrame(200, 20000), 'max_height', 20000, 5000],
+            'JPEG with a decoy frame, pixels (GD)' => ['gd', $images->jpegWithDecoyFrame(5000, 5000), 'max_pixels', 25_000_000, 24_999_999, ['maxPixels' => 24_999_999]],
+            'JPEG with a decoy frame (Imagick)' => ['imagick', $images->jpegWithDecoyFrame(20000, 200), 'max_width', 20000, 5000],
+            'JPEG with a decoy frame without max_frames (Imagick)' => ['imagick', $images->jpegWithDecoyFrame(20000, 200), 'max_width', 20000, 5000, ['maxFrames' => null]],
         ];
     }
 
@@ -140,7 +148,39 @@ final class ResourceFactoryLimitsTest extends TestCase
             'frames are not counted for GD' => ['gd', $images->animatedGif(500)],
             # the decoder reports it as before
             'not an image' => ['imagick', '... not an image ...'],
+            'JPEG within limits' => ['gd', $images->jpegHeader(5000, 5000)],
+            # the bigger size is checked, a different size within the limits is not refused
+            'JPEG with a decoy frame within limits' => ['gd', $images->jpegWithDecoyFrame(4000, 200)],
+            # a frame header in APP1 (a thumbnail in EXIF) is skipped by its length
+            'JPEG with a frame in APP1' => ['gd', $images->jpegWithFrameInApp1(100, 100, 20000, 20000)],
         ];
+    }
+
+    /**
+     * @dataProvider getDriversData
+     */
+    public function testImageWithUnreadableSizeShouldNotBeDecoded(string $driver): void
+    {
+        $imageManager = $this->createImageManager($driver);
+        $imageManager->shouldNotReceive('make');
+
+        $resourceFactory = $this->createResourceFactory($imageManager, $this->images->pngWithUnreadableHeader());
+
+        $exception = Assert::exception(
+            fn () => $resourceFactory->createResource($this->createPathInfo()),
+            UnreadableImageSizeException::class,
+            'Unable to read the size of the image "var/www/image" from its header, the image limits can not be checked.',
+        );
+        assert($exception instanceof UnreadableImageSizeException);
+
+        # existing catch blocks of the exception thrown for undecodable images still work
+        Assert::type(FilesystemException::class, $exception);
+        Assert::same('var/www/image', $exception->getLocation());
+    }
+
+    public function getDriversData(): array
+    {
+        return [['gd'], ['imagick'], ['68publishers.imagick']];
     }
 
     /**
@@ -167,6 +207,8 @@ final class ResourceFactoryLimitsTest extends TestCase
             'PNG 20000×20000' => ['imagick', $images->pngHeader(20000, 20000)],
             'GIF 500 frames' => ['imagick', $images->animatedGif(500)],
             'GIF logical screen' => ['68publishers.imagick', $images->gifWithLogicalScreen(65535, 65535)],
+            'JPEG with a decoy frame' => ['gd', $images->jpegWithDecoyFrame(20000, 20000)],
+            'unreadable size' => ['gd', $images->pngWithUnreadableHeader()],
         ];
     }
 

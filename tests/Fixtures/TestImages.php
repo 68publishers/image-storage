@@ -9,6 +9,7 @@ use function array_map;
 use function crc32;
 use function pack;
 use function str_repeat;
+use function strlen;
 use function substr;
 
 /**
@@ -85,6 +86,54 @@ final class TestImages
             . pack('vvVV', 256, 4, 1, $width)
             . pack('vvVV', 257, 4, 1, $height)
             . pack('V', 0);
+    }
+
+    /**
+     * Only SOI, APP0 and the frame header (SOF0) of the given size, enough for getimagesize() and the frame reader.
+     */
+    public function jpegHeader(int $width, int $height): string
+    {
+        return "\xFF\xD8" . $this->jpegApp0() . $this->jpegSof($width, $height) . "\xFF\xD9";
+    }
+
+    /**
+     * A JPEG whose header getimagesize() reads as 8×8: "FF 00" after SOI is a segment with a length for PHP (it skips the real
+     * headers in it), a stuffed zero for libjpeg (it reads the real frame of the given size). A decoy frame of 8×8 follows.
+     */
+    public function jpegWithDecoyFrame(int $width, int $height): string
+    {
+        $real = $this->jpegApp0() . $this->jpegSof($width, $height) . "\xFF\xD9";
+
+        return "\xFF\xD8\xFF\x00" . pack('n', strlen($real) + 2) . $real . $this->jpegSof(8, 8) . "\xFF\xD9";
+    }
+
+    /**
+     * A JPEG with a frame header of another size inside APP1 (like a thumbnail in EXIF): only the frame after it counts.
+     */
+    public function jpegWithFrameInApp1(int $width, int $height, int $app1Width, int $app1Height): string
+    {
+        $app1 = 'Exif' . "\x00\x00" . $this->jpegSof($app1Width, $app1Height);
+
+        return "\xFF\xD8\xFF\xE1" . pack('n', strlen($app1) + 2) . $app1 . $this->jpegSof($width, $height) . "\xFF\xD9";
+    }
+
+    /**
+     * The PNG signature followed by bytes getimagesize() can't read.
+     */
+    public function pngWithUnreadableHeader(): string
+    {
+        return "\x89PNG\r\n\x1A\n" . str_repeat("\x00", 8);
+    }
+
+    private function jpegApp0(): string
+    {
+        return "\xFF\xE0" . pack('n', 16) . "JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00";
+    }
+
+    private function jpegSof(int $width, int $height): string
+    {
+        # baseline, 8 bits, 3 components
+        return "\xFF\xC0" . pack('n', 17) . "\x08" . pack('nn', $height, $width) . "\x03\x01\x22\x00\x02\x11\x01\x03\x11\x01";
     }
 
     private function gifFrame(): string

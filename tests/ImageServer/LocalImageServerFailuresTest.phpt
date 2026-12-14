@@ -32,6 +32,7 @@ use SixtyEightPublishers\ImageStorage\Exception\InvalidStateException;
 use SixtyEightPublishers\ImageStorage\Exception\ModifierException;
 use SixtyEightPublishers\ImageStorage\Exception\ResponseException;
 use SixtyEightPublishers\ImageStorage\Exception\SignatureException;
+use SixtyEightPublishers\ImageStorage\Exception\UnreadableImageSizeException;
 use SixtyEightPublishers\ImageStorage\ImageServer\LocalImageServer;
 use SixtyEightPublishers\ImageStorage\ImageServer\RequestInterface;
 use SixtyEightPublishers\ImageStorage\ImageServer\ResponseFactoryInterface;
@@ -90,6 +91,7 @@ final class LocalImageServerFailuresTest extends TestCase
             'unknown modifier' => [new InvalidArgumentException('Modifier with the alias "foo" is not defined.'), 400, 'Bad request.'],
             'unsupported extension' => [PathInfoException::unsupportedExtension('<b>'), 400, 'Bad request.'],
             'image over the limits' => [new ImageLimitExceededException('path/image.png', ImageLimitExceededException::LIMIT_WIDTH, 65535, 5000), 400, 'Bad request.'],
+            'image with an unreadable size' => [new UnreadableImageSizeException('path/image.png'), 400, 'Bad request.'],
             'invalid signature' => [new SignatureException('Request contains invalid signature.'), 403, 'Forbidden.'],
             'undecodable image' => [new FilesystemException('Unable to create image "<script>alert(1)</script>".'), 500, 'Internal server error.'],
             'error' => [new DivisionByZeroError('Division by zero'), 500, 'Internal server error.'],
@@ -307,6 +309,72 @@ final class LocalImageServerFailuresTest extends TestCase
             'expired' => [3600, true],
             # far from the expiration, a slow runner must not expire it
             'before the expiration' => [60, false],
+        ];
+    }
+
+    public function testPendingMarkerShouldExistOnlyDuringGeneration(): void
+    {
+        $filesystem = $this->createFilesystem();
+        $imageStorage = $this->createImageStorage($filesystem);
+        $resource = Mockery::mock(ResourceInterface::class);
+        $markerDuringGeneration = null;
+
+        $imageStorage->shouldReceive('createResource')->once()->andReturnUsing(static function () use ($filesystem, $resource, &$markerDuringGeneration): ResourceInterface {
+            $markerDuringGeneration = $filesystem->read(self::MARKER);
+
+            return $resource;
+        });
+        $imageStorage->shouldReceive('save')->once()->with($resource)->andReturn(self::VARIANT);
+
+        $response = $this->createServer($imageStorage, failedVariantTtl: 3600, responseFactory: $this->expectImageResponse())
+            ->getImageResponse($this->createRequest());
+
+        Assert::same('image', $response->type);
+        # a process that dies during the generation leaves it
+        Assert::same('pending ' . $this->createSourceRevision($filesystem), $markerDuringGeneration);
+        Assert::false($filesystem->fileExists(self::MARKER));
+    }
+
+    /**
+     * @dataProvider getPendingMarkerAgesData
+     */
+    public function testVariantOfGenerationThatDiedShouldNotBeGeneratedAgain(int $age, bool $generated): void
+    {
+        $filesystem = $this->createLocalFilesystem();
+        $filesystem->write(self::MARKER, 'pending ' . $this->createSourceRevision($filesystem));
+        touch($this->tmpDir . '/path/w:100/image.png.failed', time() - $age);
+
+        $imageStorage = $this->createImageStorage($filesystem);
+        $resource = Mockery::mock(ResourceInterface::class);
+
+        if ($generated) {
+            $imageStorage->shouldReceive('createResource')->once()->andReturn($resource);
+            $imageStorage->shouldReceive('save')->once()->with($resource)->andReturn(self::VARIANT);
+            $response = $this->createServer($imageStorage, failedVariantTtl: 3600, responseFactory: $this->expectImageResponse())
+                ->getImageResponse($this->createRequest());
+
+            Assert::same('image', $response->type);
+            Assert::false($filesystem->fileExists(self::MARKER));
+
+            return;
+        }
+
+        $imageStorage->shouldNotReceive('createResource');
+
+        $responseException = $this->requestError($this->createServer($imageStorage, failedVariantTtl: 3600));
+
+        Assert::same(500, $responseException->getHttpCode());
+        Assert::true($responseException->isExpected());
+    }
+
+    public function getPendingMarkerAgesData(): array
+    {
+        # the lock expires after 30 s + 10 s
+        return [
+            # the generation may still run, the lock decides
+            'younger than the lock' => [10, true],
+            'older than the lock' => [100, false],
+            'expired' => [40 + 3600, true],
         ];
     }
 
@@ -628,7 +696,12 @@ final class LocalImageServerFailuresTest extends TestCase
      */
     private function createMarker(FilesystemOperator $filesystem, int $code): string
     {
-        return $code . ' ' . $filesystem->fileSize('source://' . self::SOURCE) . ':' . $filesystem->lastModified('source://' . self::SOURCE);
+        return $code . ' ' . $this->createSourceRevision($filesystem);
+    }
+
+    private function createSourceRevision(FilesystemOperator $filesystem): string
+    {
+        return $filesystem->fileSize('source://' . self::SOURCE) . ':' . $filesystem->lastModified('source://' . self::SOURCE);
     }
 
     private function createLocalFilesystem(): MountManager

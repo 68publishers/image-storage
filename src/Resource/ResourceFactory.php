@@ -25,6 +25,7 @@ use SixtyEightPublishers\ImageStorage\Bridge\Intervention\Image\ImagickErrors;
 use SixtyEightPublishers\ImageStorage\Config\Config;
 use SixtyEightPublishers\ImageStorage\Config\ImageLimits;
 use SixtyEightPublishers\ImageStorage\Exception\ImageLimitExceededException;
+use SixtyEightPublishers\ImageStorage\Exception\UnreadableImageSizeException;
 use SixtyEightPublishers\ImageStorage\Modifier\Facade\ModifierFacadeInterface;
 use SixtyEightPublishers\ImageStorage\PathInfoInterface as ImagePathInfoInterface;
 use SixtyEightPublishers\ImageStorage\Persistence\ImagePersisterInterface;
@@ -37,6 +38,7 @@ use function defined;
 use function error_clear_last;
 use function error_get_last;
 use function fclose;
+use function file_get_contents;
 use function file_put_contents;
 use function filter_var;
 use function fopen;
@@ -49,7 +51,9 @@ use function is_string;
 use function max;
 use function parse_url;
 use function sprintf;
+use function str_starts_with;
 use function stream_context_create;
+use function substr;
 use function sys_get_temp_dir;
 use function tempnam;
 use function unlink;
@@ -348,8 +352,10 @@ final class ResourceFactory implements ResourceFactoryInterface
 
     /**
      * Reads only the header (and frame headers), a decoded image could exhaust the memory before any limit applies.
+     * The size of a JPEG frame is read also as libjpeg reads it, the bigger of both sizes is checked.
      *
      * @throws ImageLimitExceededException
+     * @throws UnreadableImageSizeException
      */
     private function assertLimits(string $filename, string $location): void
     {
@@ -362,12 +368,28 @@ final class ResourceFactory implements ResourceFactoryInterface
 
         $size = @getimagesize($filename);
 
-        # not an image known to PHP, the decoder reports it
         if (false === $size) {
+            # an image by its signature with a header PHP can't read would be decoded without any check of its size
+            if ($this->hasImageSignature($filename)) {
+                throw new UnreadableImageSizeException($location);
+            }
+
+            # not an image known to PHP, the decoder reports it
             return;
         }
 
         [$width, $height] = $size;
+
+        # GD and ImageMagick decode the frame libjpeg finds, getimagesize() can read another one (a decoy behind "FF 00")
+        if (IMAGETYPE_JPEG === $size[2]) {
+            $frameSize = JpegFrameReader::read($filename);
+
+            if (null !== $frameSize) {
+                $width = max($width, $frameSize[0]);
+                $height = max($height, $frameSize[1]);
+            }
+        }
+
         $frames = 1;
         $pixels = $width * $height;
 
@@ -378,7 +400,7 @@ final class ResourceFactory implements ResourceFactoryInterface
             if (null !== $ping) {
                 [$frames, $frameSizes] = $ping;
                 # frames are coalesced into the screen size
-                $pixels = $frames * $size[0] * $size[1];
+                $pixels = $frames * $width * $height;
 
                 if (null !== $frameSizes) {
                     $width = max($width, ...array_column($frameSizes, 0));
@@ -403,6 +425,24 @@ final class ResourceFactory implements ResourceFactoryInterface
         if (null !== $limits->maxPixels && $pixels > $limits->maxPixels) {
             throw new ImageLimitExceededException($location, ImageLimitExceededException::LIMIT_PIXELS, $pixels, $limits->maxPixels);
         }
+    }
+
+    /**
+     * The formats getimagesize() reads (JPEG, PNG, GIF, WebP), recognized by the first bytes.
+     */
+    private function hasImageSignature(string $filename): bool
+    {
+        $header = @file_get_contents($filename, false, null, 0, 12);
+
+        if (false === $header) {
+            return false;
+        }
+
+        return str_starts_with($header, "\xFF\xD8\xFF")
+            || str_starts_with($header, "\x89PNG\r\n\x1A\n")
+            || str_starts_with($header, 'GIF87a')
+            || str_starts_with($header, 'GIF89a')
+            || (str_starts_with($header, 'RIFF') && 'WEBP' === substr($header, 8, 4));
     }
 
     /**

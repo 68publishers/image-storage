@@ -19,6 +19,7 @@ use SixtyEightPublishers\ImageStorage\Exception\InvalidStateException;
 use SixtyEightPublishers\ImageStorage\Exception\ModifierException;
 use SixtyEightPublishers\ImageStorage\Exception\ResponseException;
 use SixtyEightPublishers\ImageStorage\Exception\SignatureException;
+use SixtyEightPublishers\ImageStorage\Exception\UnreadableImageSizeException;
 use SixtyEightPublishers\ImageStorage\ImageStorageInterface;
 use SixtyEightPublishers\ImageStorage\PathInfoInterface;
 use SixtyEightPublishers\ImageStorage\Persistence\ImagePersisterInterface;
@@ -53,6 +54,9 @@ final class LocalImageServer implements ImageServerInterface
     ];
 
     private const FAILED_MARKER_SUFFIX = '.failed';
+
+    # written before the generation, a process that dies (memory, time) leaves it and the variant counts as failed
+    private const PENDING_MARKER = 'pending';
 
     # reading the source and writing the variant take time too
     private const LOCK_TTL_MARGIN = 10;
@@ -189,20 +193,30 @@ final class LocalImageServer implements ImageServerInterface
             # before the copy, a source replaced meanwhile must not be marked by a failure of the previous one
             $sourceRevision = 0 < $this->failedVariantTtl ? $this->getSourceRevision($pathInfo) : '';
 
+            $this->writeMarker($pathInfo, self::PENDING_MARKER, $sourceRevision);
+
             try {
-                return $this->imageStorage->save(
+                $path = $this->imageStorage->save(
                     $this->imageStorage->createResource($pathInfo),
                 );
             } catch (FileNotFoundException $e) {
+                $this->deleteMarker($pathInfo);
+
                 throw $e;
             } catch (Throwable $e) {
                 # only a failure that repeats (invalid input, an undecodable source), not e.g. a failed write
                 if ($this->isPermanentFailure($e)) {
-                    $this->writeFailedMarker($pathInfo, $this->getHttpCode($e), $sourceRevision);
+                    $this->writeMarker($pathInfo, (string) $this->getHttpCode($e), $sourceRevision);
+                } else {
+                    $this->deleteMarker($pathInfo);
                 }
 
                 throw $e;
             }
+
+            $this->deleteMarker($pathInfo);
+
+            return $path;
         } finally {
             $this->releaseLock($lock);
         }
@@ -256,12 +270,22 @@ final class LocalImageServer implements ImageServerInterface
                 return;
             }
 
-            if (time() - $filesystem->lastModified($markerPath) >= $this->failedVariantTtl) {
+            $age = time() - $filesystem->lastModified($markerPath);
+
+            # "<HTTP code> <revision of the source>", or "pending <revision>" while a request generates the variant
+            $marker = explode(' ', $filesystem->read($markerPath), 2);
+            $pending = self::PENDING_MARKER === $marker[0];
+
+            # a generation still running (it can't take longer than the lock), the lock decides
+            if ($pending && $age < $this->getLockTtl()) {
                 return;
             }
 
-            # "<HTTP code> <revision of the source>"
-            $marker = explode(' ', $filesystem->read($markerPath), 2);
+            # a pending marker older than the lock was left by a process that died (memory, time limit): failed since the lock expired
+            if ($age - ($pending ? $this->getLockTtl() : 0) >= $this->failedVariantTtl) {
+                return;
+            }
+
             $code = 400 === (int) $marker[0] ? 400 : 500;
 
             # the source was replaced after the failure, e.g. while the failed request was running
@@ -280,17 +304,42 @@ final class LocalImageServer implements ImageServerInterface
         )), expected: true);
     }
 
-    private function writeFailedMarker(PathInfoInterface $pathInfo, int $code, string $sourceRevision): void
+    /**
+     * @param string $state an HTTP code of the failure or PENDING_MARKER
+     */
+    private function writeMarker(PathInfoInterface $pathInfo, string $state, string $sourceRevision): void
     {
         if (0 >= $this->failedVariantTtl) {
             return;
         }
 
         try {
-            $this->imageStorage->getFilesystem()->write($this->getFailedMarkerPath($pathInfo), $code . ' ' . $sourceRevision);
+            $this->imageStorage->getFilesystem()->write($this->getFailedMarkerPath($pathInfo), $state . ' ' . $sourceRevision);
         } catch (LeagueFilesystemException) {
             # the original error is more important
         }
+    }
+
+    private function deleteMarker(PathInfoInterface $pathInfo): void
+    {
+        if (0 >= $this->failedVariantTtl) {
+            return;
+        }
+
+        try {
+            $this->imageStorage->getFilesystem()->delete($this->getFailedMarkerPath($pathInfo));
+        } catch (LeagueFilesystemException) {
+            # an expired marker is ignored anyway
+        }
+    }
+
+    /**
+     * Seconds, the lock (and a generation) expire after them.
+     */
+    private function getLockTtl(): int
+    {
+        # without the ImageMagick time limit 30 s is assumed
+        return ($this->maxGenerationTime ?? 30) + self::LOCK_TTL_MARGIN;
     }
 
     /**
@@ -325,8 +374,7 @@ final class LocalImageServer implements ImageServerInterface
         $path = $pathInfo->getPath();
         $lock = $this->lockFactory->createLock(
             '68publishers-image-storage:' . $this->imageStorage->getName() . ':' . $path,
-            # without the ImageMagick time limit 30 s is assumed
-            (float) (($this->maxGenerationTime ?? 30) + self::LOCK_TTL_MARGIN),
+            (float) $this->getLockTtl(),
             # released explicitly, a failing release in the destructor would break the response
             false,
         );
@@ -363,7 +411,8 @@ final class LocalImageServer implements ImageServerInterface
             $e instanceof InvalidArgumentException,
             $e instanceof ModifierException,
             $e instanceof PathInfoException,
-            $e instanceof ImageLimitExceededException => 400,
+            $e instanceof ImageLimitExceededException,
+            $e instanceof UnreadableImageSizeException => 400,
             default => 500,
         };
     }
