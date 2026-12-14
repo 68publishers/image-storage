@@ -35,7 +35,9 @@ use Tester\Assert;
 use Tester\TestCase;
 use function array_combine;
 use function array_map;
+use function chdir;
 use function file_put_contents;
+use function getcwd;
 use function mkdir;
 use function str_repeat;
 use function sys_get_temp_dir;
@@ -121,6 +123,30 @@ final class ResourceFactoryImageTypeTest extends TestCase
         try {
             Assert::same($image, $this->createResourceFactory($imageManager, '', false)->createResourceFromFile($this->createPathInfo(), $dir . '/' . $name)->getSource());
         } finally {
+            NetteFileSystem::delete($dir);
+        }
+    }
+
+    public function testImageMagickShouldReadFileWithRelativeNameEndingWithBracket(): void
+    {
+        # the temporary link is in another directory than the working one, a relative target would resolve from there
+        $dir = sys_get_temp_dir() . '/' . uniqid('ImageStorageTest', true);
+        mkdir($dir . '/images', 0777, true);
+        file_put_contents($dir . '/images/photo.jpg', $this->images->image('jpeg', 10, 10));
+        file_put_contents($dir . '/images/photo.jpg[0]', $this->images->image('jpeg'));
+        $image = $this->createImage();
+        $imageManager = $this->createImageManager('imagick');
+        $imageManager->shouldReceive('make')
+            ->once()
+            ->with(Mockery::on(static fn (mixed $imagick): bool => $imagick instanceof Imagick && 64 === $imagick->getImageWidth()))
+            ->andReturn($image);
+        $cwd = (string) getcwd();
+        chdir($dir);
+
+        try {
+            Assert::same($image, $this->createResourceFactory($imageManager, '', false)->createResourceFromFile($this->createPathInfo(), 'images/photo.jpg[0]')->getSource());
+        } finally {
+            chdir($cwd);
             NetteFileSystem::delete($dir);
         }
     }

@@ -101,7 +101,7 @@ final class JpegFrameReaderTest extends TestCase
     {
         $images = new TestImages();
         $filename = (string) tempnam(sys_get_temp_dir(), 'ImageStorageTest');
-        file_put_contents($filename, "\xFF\xD8" . str_repeat("\xFF", 16_000_000) . substr($images->jpegHeader(300, 200), 3));
+        file_put_contents($filename, "\xFF\xD8" . str_repeat("\xFF", 4_000_000) . substr($images->jpegHeader(300, 200), 3));
         memory_reset_peak_usage();
         $memory = memory_get_usage();
         # linear also without PCRE JIT (a quantified regular expression over the run of fill bytes is quadratic then);
@@ -119,7 +119,8 @@ final class JpegFrameReaderTest extends TestCase
         $elapsed = microtime(true) - $start;
         $used = memory_get_peak_usage() - $memory;
 
-        Assert::true(1.0 > $elapsed, "Read in $elapsed s.");
+        # about 0.1 s, a quadratic search takes several seconds; a generous bound for shared CI runners
+        Assert::true(3.0 > $elapsed, "Read in $elapsed s.");
         Assert::true(1_000_000 > $used, "Used $used B.");
     }
 

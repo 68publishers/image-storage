@@ -55,6 +55,7 @@ use function is_file;
 use function is_string;
 use function max;
 use function parse_url;
+use function realpath;
 use function sprintf;
 use function str_ends_with;
 use function stream_context_create;
@@ -460,10 +461,12 @@ final class ResourceFactory implements ResourceFactoryInterface
             return;
         }
 
+        # the link is in another directory, a relative target would resolve from there
+        $target = realpath($filename) ?: $filename;
         $alias = (string) tempnam(sys_get_temp_dir(), '68Publishers_ImageStorage');
         @unlink($alias);
 
-        if (!@symlink($filename, $alias) && !@copy($filename, $alias)) {
+        if (!@symlink($target, $alias) && !@copy($target, $alias)) {
             throw new ImagickException(sprintf('Unable to read the file "%s" under a plain name.', $filename));
         }
 
