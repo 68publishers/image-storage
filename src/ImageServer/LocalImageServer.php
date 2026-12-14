@@ -203,7 +203,10 @@ final class LocalImageServer implements ImageServerInterface
             # the token tells the marker of this generation from a marker of another one written meanwhile
             $pending = self::PENDING_MARKER . ' ' . $attempt . ' ' . $sourceRevision . ' ' . ($pendingSince ?? time()) . ' ' . bin2hex(random_bytes(8));
 
-            $this->writeMarker($pathInfo, $pending);
+            # a missing source writes nothing (the marker would leave the directories of the variant behind)
+            if ('' !== $sourceRevision) {
+                $this->writeMarker($pathInfo, $pending);
+            }
 
             try {
                 $path = $this->imageStorage->save(
@@ -297,7 +300,10 @@ final class LocalImageServer implements ImageServerInterface
             $fields = $pending ? array_slice($marker, 2) : array_slice($marker, 1);
             $revision = $fields[0] ?? '';
             $time = $fields[1] ?? '';
-            $age = time() - ('' !== $time ? (int) $time : $filesystem->lastModified($markerPath));
+            # a time in the future (a server with a clock ahead, a broken content) must not extend the failure, the time
+            # of the file is used then
+            $markerTime = '' !== $time && time() >= (int) $time ? (int) $time : $filesystem->lastModified($markerPath);
+            $age = max(0, time() - $markerTime);
 
             # the source was replaced after the failure, e.g. while the failed request was running
             if ($revision !== $this->getSourceRevision($pathInfo)) {
@@ -312,7 +318,7 @@ final class LocalImageServer implements ImageServerInterface
                 # a generation that may still run (it can't take longer than the lock): the lock decides, without a lock
                 # the marker keeps its time, so a generation that died is not taken for a running one by every request
                 if ($age < $this->getLockTtl() && !$lockHeld) {
-                    return [$attempt, time() - $age];
+                    return [$attempt, $markerTime];
                 }
 
                 # older than the lock or its lock is gone: the process died (memory, time limit) or the generation is slower
@@ -356,14 +362,16 @@ final class LocalImageServer implements ImageServerInterface
      * Replaces the marker only if it is still the expected one (the marker of this generation) or there is none:
      * a generation that outlived its lock must not overwrite the marker of a newer one.
      *
-     * A read and a write are not atomic (the filesystems have no conditional write), a marker written in between is lost;
-     * that takes a generation slower than the lock and costs one more attempt at most.
+     * A read and a write are not atomic (the filesystems have no conditional write), a marker written in between is lost and
+     * the attempts start again (up to two more generations). With a lock shared by all instances that takes a generation
+     * slower than the lock; without a lock, or with a lock of each instance, it happens to concurrent requests.
      */
     private function replaceMarker(PathInfoInterface $pathInfo, string $expected, string $content): void
     {
         $current = $this->readMarker($pathInfo);
 
-        if (null === $current || $expected === $current) {
+        # a marker that can't be read is replaced as before the check
+        if (null === $current || false === $current || $expected === $current) {
             $this->writeMarker($pathInfo, $content);
         }
     }
@@ -373,7 +381,10 @@ final class LocalImageServer implements ImageServerInterface
      */
     private function deleteMarker(PathInfoInterface $pathInfo, string $expected): void
     {
-        if (0 >= $this->failedVariantTtl || $expected !== $this->readMarker($pathInfo)) {
+        $current = $this->readMarker($pathInfo);
+
+        # a marker that can't be read is deleted as before the check
+        if (0 >= $this->failedVariantTtl || null === $current || (false !== $current && $expected !== $current)) {
             return;
         }
 
@@ -384,7 +395,10 @@ final class LocalImageServer implements ImageServerInterface
         }
     }
 
-    private function readMarker(PathInfoInterface $pathInfo): ?string
+    /**
+     * @return string|false|null the content, null when there is no marker, false when it can't be read
+     */
+    private function readMarker(PathInfoInterface $pathInfo): string|false|null
     {
         if (0 >= $this->failedVariantTtl) {
             return null;
@@ -396,7 +410,7 @@ final class LocalImageServer implements ImageServerInterface
         try {
             return $filesystem->fileExists($markerPath) ? $filesystem->read($markerPath) : null;
         } catch (LeagueFilesystemException) {
-            return null;
+            return false;
         }
     }
 

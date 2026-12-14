@@ -35,6 +35,7 @@ use SixtyEightPublishers\ImageStorage\PathInfoInterface as ImagePathInfoInterfac
 use SixtyEightPublishers\ImageStorage\Persistence\ImagePersisterInterface;
 use Throwable;
 use function array_column;
+use function array_filter;
 use function array_map;
 use function array_sum;
 use function constant;
@@ -42,28 +43,56 @@ use function defined;
 use function error_clear_last;
 use function error_get_last;
 use function fclose;
-use function file_get_contents;
 use function file_put_contents;
 use function filter_var;
 use function fopen;
 use function fwrite;
 use function get_debug_type;
 use function getimagesize;
-use function image_type_to_extension;
 use function implode;
 use function is_file;
 use function is_string;
 use function max;
 use function parse_url;
 use function sprintf;
-use function strtoupper;
 use function stream_context_create;
 use function sys_get_temp_dir;
 use function tempnam;
 use function unlink;
+use const IMAGETYPE_AVIF;
+use const IMAGETYPE_BMP;
+use const IMAGETYPE_GIF;
+use const IMAGETYPE_ICO;
+use const IMAGETYPE_JPEG;
+use const IMAGETYPE_PNG;
+use const IMAGETYPE_PSD;
+use const IMAGETYPE_TIFF_II;
+use const IMAGETYPE_TIFF_MM;
+use const IMAGETYPE_WBMP;
+use const IMAGETYPE_WEBP;
 
 final class ResourceFactory implements ResourceFactoryInterface
 {
+    /**
+     * Raster types the content may have (by getimagesize()), with the coder of ImageMagick and the MIME types the type
+     * may have in SupportedType.
+     *
+     * @var array<int, array{string, non-empty-list<string>}>
+     */
+    private const IMAGE_TYPES = [
+        IMAGETYPE_JPEG => ['JPEG', ['image/jpeg', 'image/jpg', 'image/pjpeg']],
+        IMAGETYPE_PNG => ['PNG', ['image/png', 'image/x-png']],
+        IMAGETYPE_GIF => ['GIF', ['image/gif']],
+        IMAGETYPE_WEBP => ['WEBP', ['image/webp', 'image/x-webp']],
+        IMAGETYPE_AVIF => ['AVIF', ['image/avif']],
+        IMAGETYPE_BMP => ['BMP', ['image/bmp', 'image/x-bmp', 'image/x-ms-bmp', 'image/ms-bmp']],
+        IMAGETYPE_WBMP => ['WBMP', ['image/vnd.wap.wbmp']],
+        IMAGETYPE_ICO => ['ICO', ['image/vnd.microsoft.icon', 'image/x-icon']],
+        IMAGETYPE_PSD => ['PSD', ['image/psd', 'image/vnd.adobe.photoshop', 'image/x-photoshop']],
+        IMAGETYPE_TIFF_II => ['TIFF', ['image/tiff']],
+        IMAGETYPE_TIFF_MM => ['TIFF', ['image/tiff']],
+    ];
+
     public function __construct(
         private readonly FilesystemReader $filesystemReader,
         private readonly ImageManager $imageManager,
@@ -377,7 +406,11 @@ final class ResourceFactory implements ResourceFactoryInterface
             throw new UnreadableImageSizeException($location);
         }
 
-        if (!SupportedType::isTypeSupported($size['mime'])) {
+        # the type is known by its constant: SupportedType may name it by another MIME type than getimagesize() (image/jpg,
+        # image/x-ms-bmp), and a type PHP reads but ImageMagick should not decode as a raster image (SVG) is not in the table
+        $names = self::IMAGE_TYPES[$size[2]][1] ?? [];
+
+        if ([] === array_filter($names, SupportedType::isTypeSupported(...))) {
             throw new UnsupportedImageTypeException($location, $size['mime']);
         }
 
@@ -397,9 +430,9 @@ final class ResourceFactory implements ResourceFactoryInterface
 
         try {
             $imagick->setBackgroundColor(new ImagickPixel('transparent'));
-            # a format set before the read applies to a blob only (a file or a file handle is detected by the content again)
-            $imagick->setFormat(strtoupper((string) image_type_to_extension($type, false)));
-            $imagick->readImageBlob((string) @file_get_contents($filename));
+            # the coder as a prefix of the path, ImageMagick would choose it by the content (a file handle or setFormat()
+            # with a file are detected again); the path was read by getimagesize(), it exists as it is
+            $imagick->readImage(self::IMAGE_TYPES[$type][0] . ':' . $filename);
             $imagick->setImageType(defined(Imagick::class . '::IMGTYPE_TRUECOLORALPHA') ? Imagick::IMGTYPE_TRUECOLORALPHA : Imagick::IMGTYPE_TRUECOLORMATTE);
         } catch (ImagickException $e) {
             throw new NotReadableException(sprintf('Unable to read image from path (%s).', $location), 0, $e);
@@ -499,12 +532,6 @@ final class ResourceFactory implements ResourceFactoryInterface
      */
     private function pingFrames(string $filename, string $location, ImageLimits $limits, int $imageType): ?array
     {
-        $content = @file_get_contents($filename);
-
-        if (false === $content) {
-            return null;
-        }
-
         $resourceLimits = [Imagick::RESOURCETYPE_AREA => PHP_INT_MAX];
 
         foreach (['RESOURCETYPE_WIDTH', 'RESOURCETYPE_HEIGHT'] as $constant) {
@@ -531,9 +558,8 @@ final class ResourceFactory implements ResourceFactoryInterface
         $imagick = new Imagick();
 
         try {
-            # in the format PHP detected (a format set before the read applies to a blob only), the same as the decoder
-            $imagick->setFormat(strtoupper((string) image_type_to_extension($imageType, false)));
-            $imagick->pingImageBlob($content);
+            # in the format PHP detected, the same as the decoder
+            $imagick->pingImage(self::IMAGE_TYPES[$imageType][0] . ':' . $filename);
             $frames = $imagick->getNumberImages();
 
             if (0 >= $frames) {

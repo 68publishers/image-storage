@@ -10,6 +10,9 @@ use Tester\Assert;
 use Tester\TestCase;
 use function chr;
 use function file_put_contents;
+use function memory_get_peak_usage;
+use function memory_get_usage;
+use function memory_reset_peak_usage;
 use function microtime;
 use function pack;
 use function sprintf;
@@ -45,7 +48,7 @@ final class JpegFrameReaderTest extends TestCase
         $data = [
             'baseline' => [$images->jpegHeader(300, 200), [300, 200]],
             'complete image' => [$images->image('jpeg', 64, 48), [64, 48]],
-            'frame behind "FF 00"' => [$images->jpegWithDecoyFrame(12000, 200), [12000, 200]],
+            'frame behind "FF 00"' => [$images->jpegWithOtherFrameForPhp(12000, 200), [12000, 200]],
             'frame in APP1 is skipped' => [$images->jpegWithFrameInApp1(100, 100, 20000, 20000), [100, 100]],
             'fill bytes before a marker' => [$jpeg("\xFF\xFF\xFF" . substr($sof(0xC0, 10, 20), 1)), [10, 20]],
             'bytes before the first marker' => [$jpeg("\x00\x00\x12\x34" . $sof(0xC0, 10, 20)), [10, 20]],
@@ -76,7 +79,39 @@ final class JpegFrameReaderTest extends TestCase
             $data[sprintf('marker %X with length 2', $marker)] = [$jpeg("\xFF" . chr($marker) . pack('n', 2) . $sof(0xC0, 10, 20)), [10, 20]];
         }
 
+        # data of a segment that ends with 0xFF at the end of the read buffer (64 KiB) is not a fill byte of the next marker:
+        # the bytes behind it start without 0xFF and are skipped as libjpeg skips them
+        foreach ([-1, 0, 1] as $shift) {
+            $length = 65532 + $shift;
+            $data[sprintf('segment data ending with FF at the buffer end %+d', $shift)] = [
+                $jpeg("\xFF\xE1" . pack('n', $length) . str_repeat("\x00", $length - 3) . "\xFF" . substr($sof(0xC0, 16, 16), 1) . $sof(0xC0, 30, 40)),
+                [30, 40],
+            ];
+        }
+
         return $data;
+    }
+
+    public function testFrameBehindMegabytesOfFillBytesShouldBeFoundQuicklyInLittleMemory(): void
+    {
+        $images = new TestImages();
+        $filename = (string) tempnam(sys_get_temp_dir(), 'ImageStorageTest');
+        file_put_contents($filename, "\xFF\xD8" . str_repeat("\xFF", 16_000_000) . substr($images->jpegHeader(300, 200), 3));
+        memory_reset_peak_usage();
+        $memory = memory_get_usage();
+        $start = microtime(true);
+
+        try {
+            Assert::same([300, 200], JpegFrameReader::read($filename));
+        } finally {
+            unlink($filename);
+        }
+
+        $elapsed = microtime(true) - $start;
+        $used = memory_get_peak_usage() - $memory;
+
+        Assert::true(1.0 > $elapsed, "Read in $elapsed s.");
+        Assert::true(1_000_000 > $used, "Used $used B.");
     }
 
     public function testFrameBehindMegabytesOfOtherBytesShouldBeFoundQuickly(): void

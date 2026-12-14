@@ -29,8 +29,10 @@ use function assert;
 use function extension_loaded;
 use function microtime;
 use function uopz_redefine;
+use function uopz_set_hook;
 use function uopz_set_return;
 use function uopz_undefine;
+use function uopz_unset_hook;
 use function uopz_unset_return;
 
 require __DIR__ . '/../bootstrap.php';
@@ -78,7 +80,7 @@ final class ResourceFactoryImagickFallbacksTest extends TestCase
      */
     public function testErrorOfPingShouldBeReported(ImagickException $pingException, ?string $exceptionClass, ?string $limit): void
     {
-        uopz_set_return(Imagick::class, 'pingImageBlob', static function () use ($pingException): void {
+        uopz_set_return(Imagick::class, 'pingImage', static function () use ($pingException): void {
             throw $pingException;
         }, true);
 
@@ -112,7 +114,7 @@ final class ResourceFactoryImagickFallbacksTest extends TestCase
                 Assert::same($pingException, $exception->getPrevious());
             }
         } finally {
-            uopz_unset_return(Imagick::class, 'pingImageBlob');
+            uopz_unset_return(Imagick::class, 'pingImage');
         }
     }
 
@@ -131,6 +133,31 @@ final class ResourceFactoryImagickFallbacksTest extends TestCase
     protected function tearDown(): void
     {
         Mockery::close();
+    }
+
+    public function testPingShouldBeGivenTheCoderOfTheDetectedType(): void
+    {
+        # without the coder ImageMagick chooses one by the content (a ping of some formats starts a delegate), the ping of a file
+        # whose content it can't read as such fails and is not observable otherwise
+        $paths = [];
+        uopz_set_hook(Imagick::class, 'pingImage', static function (string $filename) use (&$paths): void {
+            $paths[] = $filename;
+        });
+
+        try {
+            $image = Mockery::mock(Image::class);
+            $image->shouldReceive('setFileInfoFromPath')->zeroOrMoreTimes();
+            $imageManager = Mockery::mock(ImageManager::class);
+            $imageManager->config = ['driver' => 'imagick'];
+            $imageManager->shouldReceive('make')->once()->andReturn($image);
+
+            $this->createResourceFactory($imageManager, (new TestImages())->image('jpeg'), new ImageLimits(maxFrames: 100))->createResource($this->createPathInfo());
+        } finally {
+            uopz_unset_hook(Imagick::class, 'pingImage');
+        }
+
+        Assert::count(1, $paths);
+        Assert::match('JPEG:%a%', $paths[0]);
     }
 
     private function createResourceFactory(ImageManager $imageManager, string $content, ImageLimits $limits): ResourceFactory

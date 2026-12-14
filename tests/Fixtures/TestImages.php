@@ -99,9 +99,9 @@ final class TestImages
 
     /**
      * A JPEG whose header getimagesize() reads as 8×8: "FF 00" after SOI is a segment with a length for PHP (it skips the real
-     * headers in it), a stuffed zero for libjpeg (it reads the real frame of the given size). A decoy frame of 8×8 follows.
+     * headers in it), a stuffed zero for libjpeg (it reads the real frame of the given size). A frame header of 8×8 follows.
      */
-    public function jpegWithDecoyFrame(int $width, int $height): string
+    public function jpegWithOtherFrameForPhp(int $width, int $height): string
     {
         $real = $this->jpegApp0() . $this->jpegSof($width, $height) . "\xFF\xD9";
 
@@ -119,14 +119,25 @@ final class TestImages
     }
 
     /**
-     * The same as jpegWithDecoyFrame(), with a segment of the given marker and a length below 2 in front of the real headers:
+     * The same as jpegWithOtherFrameForPhp(), with a segment of the given marker and a length below 2 in front of the real headers:
      * libjpeg skips no data of APPn, COM or DNL with such a length and reads on.
      */
-    public function jpegWithDecoyFrameBehindEmptySegment(int $width, int $height, int $marker = 0xE0, int $length = 0): string
+    public function jpegWithOtherFrameForPhpBehindEmptySegment(int $width, int $height, int $marker = 0xE0, int $length = 0): string
     {
         $real = "\xFF" . chr($marker) . pack('n', $length) . $this->jpegApp0() . $this->jpegSof($width, $height) . "\xFF\xD9";
 
         return "\xFF\xD8\xFF\x00" . pack('n', strlen($real) + 2) . $real . $this->jpegSof(8, 8) . "\xFF\xD9";
+    }
+
+    /**
+     * The same as jpegWithOtherFrameForPhp() behind an APP1 whose data ends with 0xFF at 64 KiB (the end of a read buffer)
+     * and is followed by a frame header of 16×16 without its 0xFF: libjpeg skips these bytes, they are not a marker.
+     */
+    public function jpegWithOtherFrameForPhpBehindBufferEnd(int $width, int $height): string
+    {
+        $app1 = "\xFF\xE1" . pack('n', 65532) . str_repeat("\x00", 65529) . "\xFF";
+
+        return "\xFF\xD8" . $app1 . substr($this->jpegSof(16, 16), 1) . substr($this->jpegWithOtherFrameForPhp($width, $height), 2);
     }
 
     /**
