@@ -331,29 +331,36 @@ final class LocalImageServerFailuresTest extends TestCase
 
         Assert::same('image', $response->type);
         # a process that dies during the generation leaves it
-        Assert::same('pending ' . $this->createSourceRevision($filesystem), $markerDuringGeneration);
+        Assert::same('pending 1 ' . $this->createSourceRevision($filesystem), $markerDuringGeneration);
         Assert::false($filesystem->fileExists(self::MARKER));
     }
 
     /**
      * @dataProvider getPendingMarkerAgesData
      */
-    public function testVariantOfGenerationThatDiedShouldNotBeGeneratedAgain(int $age, bool $generated): void
+    public function testVariantOfGenerationThatDiedShouldNotBeGeneratedAgain(int $attempt, int $age, ?int $nextAttempt): void
     {
         $filesystem = $this->createLocalFilesystem();
-        $filesystem->write(self::MARKER, 'pending ' . $this->createSourceRevision($filesystem));
+        $revision = $this->createSourceRevision($filesystem);
+        $filesystem->write(self::MARKER, 'pending ' . $attempt . ' ' . $revision);
         touch($this->tmpDir . '/path/w:100/image.png.failed', time() - $age);
 
         $imageStorage = $this->createImageStorage($filesystem);
         $resource = Mockery::mock(ResourceInterface::class);
 
-        if ($generated) {
-            $imageStorage->shouldReceive('createResource')->once()->andReturn($resource);
+        if (null !== $nextAttempt) {
+            $markerDuringGeneration = null;
+            $imageStorage->shouldReceive('createResource')->once()->andReturnUsing(static function () use ($filesystem, $resource, &$markerDuringGeneration): ResourceInterface {
+                $markerDuringGeneration = $filesystem->read(self::MARKER);
+
+                return $resource;
+            });
             $imageStorage->shouldReceive('save')->once()->with($resource)->andReturn(self::VARIANT);
             $response = $this->createServer($imageStorage, failedVariantTtl: 3600, responseFactory: $this->expectImageResponse())
                 ->getImageResponse($this->createRequest());
 
             Assert::same('image', $response->type);
+            Assert::same('pending ' . $nextAttempt . ' ' . $revision, $markerDuringGeneration);
             Assert::false($filesystem->fileExists(self::MARKER));
 
             return;
@@ -372,10 +379,30 @@ final class LocalImageServerFailuresTest extends TestCase
         # the lock expires after 30 s + 10 s
         return [
             # the generation may still run, the lock decides
-            'younger than the lock' => [10, true],
-            'older than the lock' => [100, false],
-            'expired' => [40 + 3600, true],
+            'first attempt younger than the lock' => [1, 10, 1],
+            # died or slower than the lock: one more attempt (a slow generation must not end with 500)
+            'first attempt older than the lock' => [1, 100, 2],
+            'second attempt younger than the lock' => [2, 10, 2],
+            'second attempt older than the lock' => [2, 100, null],
+            'second attempt expired' => [2, 40 + 3600, 1],
         ];
+    }
+
+    public function testPendingMarkerOfReplacedSourceShouldBeIgnored(): void
+    {
+        $filesystem = $this->createLocalFilesystem();
+        $filesystem->write(self::MARKER, 'pending 2 1:1');
+        touch($this->tmpDir . '/path/w:100/image.png.failed', time() - 100);
+
+        $imageStorage = $this->createImageStorage($filesystem);
+        $resource = Mockery::mock(ResourceInterface::class);
+        $imageStorage->shouldReceive('createResource')->once()->andReturn($resource);
+        $imageStorage->shouldReceive('save')->once()->with($resource)->andReturn(self::VARIANT);
+
+        $response = $this->createServer($imageStorage, failedVariantTtl: 3600, responseFactory: $this->expectImageResponse())
+            ->getImageResponse($this->createRequest());
+
+        Assert::same('image', $response->type);
     }
 
     public function testMarkerShouldNotBeWrittenIfSourceNotFound(): void

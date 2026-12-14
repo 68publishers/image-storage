@@ -55,8 +55,11 @@ final class LocalImageServer implements ImageServerInterface
 
     private const FAILED_MARKER_SUFFIX = '.failed';
 
-    # written before the generation, a process that dies (memory, time) leaves it and the variant counts as failed
+    # written before the generation with the number of the attempt, a process that dies (memory, time) leaves it
     private const PENDING_MARKER = 'pending';
+
+    # a generation longer than the lock is not distinguishable from a process that died: one more attempt, then failed
+    private const MAX_ATTEMPTS = 2;
 
     # reading the source and writing the variant take time too
     private const LOCK_TTL_MARGIN = 10;
@@ -176,7 +179,7 @@ final class LocalImageServer implements ImageServerInterface
             return $pathInfo->getPath();
         }
 
-        $this->assertNotFailedRecently($pathInfo);
+        $attempt = $this->assertNotFailedRecently($pathInfo);
 
         $lock = $this->acquireLock($pathInfo);
 
@@ -187,13 +190,13 @@ final class LocalImageServer implements ImageServerInterface
                     return $pathInfo->getPath();
                 }
 
-                $this->assertNotFailedRecently($pathInfo);
+                $attempt = $this->assertNotFailedRecently($pathInfo);
             }
 
             # before the copy, a source replaced meanwhile must not be marked by a failure of the previous one
             $sourceRevision = 0 < $this->failedVariantTtl ? $this->getSourceRevision($pathInfo) : '';
 
-            $this->writeMarker($pathInfo, self::PENDING_MARKER, $sourceRevision);
+            $this->writeMarker($pathInfo, self::PENDING_MARKER . ' ' . $attempt, $sourceRevision);
 
             try {
                 $path = $this->imageStorage->save(
@@ -254,12 +257,16 @@ final class LocalImageServer implements ImageServerInterface
     /**
      * The marker is a file in the cache filesystem, so it is shared by all instances and deleted with the variants.
      *
+     * @return int the number of the attempt of the generation (the pending marker keeps it)
+     *
      * @throws ResponseException
+     *
+     * @phpstan-impure
      */
-    private function assertNotFailedRecently(PathInfoInterface $pathInfo): void
+    private function assertNotFailedRecently(PathInfoInterface $pathInfo): int
     {
         if (0 >= $this->failedVariantTtl) {
-            return;
+            return 1;
         }
 
         $markerPath = $this->getFailedMarkerPath($pathInfo);
@@ -267,35 +274,47 @@ final class LocalImageServer implements ImageServerInterface
 
         try {
             if (!$filesystem->fileExists($markerPath)) {
-                return;
+                return 1;
             }
 
             $age = time() - $filesystem->lastModified($markerPath);
 
-            # "<HTTP code> <revision of the source>", or "pending <revision>" while a request generates the variant
-            $marker = explode(' ', $filesystem->read($markerPath), 2);
+            # "<HTTP code> <revision of the source>", or "pending <attempt> <revision>" while a request generates the variant
+            $marker = explode(' ', $filesystem->read($markerPath), 3);
             $pending = self::PENDING_MARKER === $marker[0];
+            $revision = ($pending ? $marker[2] ?? '' : $marker[1] ?? '');
 
-            # a generation still running (it can't take longer than the lock), the lock decides
-            if ($pending && $age < $this->getLockTtl()) {
-                return;
+            # the source was replaced after the failure, e.g. while the failed request was running
+            if ($revision !== $this->getSourceRevision($pathInfo)) {
+                $filesystem->delete($markerPath);
+
+                return 1;
             }
 
-            # a pending marker older than the lock was left by a process that died (memory, time limit): failed since the lock expired
-            if ($age - ($pending ? $this->getLockTtl() : 0) >= $this->failedVariantTtl) {
-                return;
+            if ($pending) {
+                $attempt = max(1, (int) ($marker[1] ?? 1));
+
+                # a generation still running (it can't take longer than the lock), the lock decides
+                if ($age < $this->getLockTtl()) {
+                    return $attempt;
+                }
+
+                # older than the lock: the process died (memory, time limit) or the generation is slower than the lock,
+                # another attempt; after the last one it counts as failed since the lock expired
+                if (self::MAX_ATTEMPTS > $attempt) {
+                    return $attempt + 1;
+                }
+
+                $age -= $this->getLockTtl();
+            }
+
+            if ($age >= $this->failedVariantTtl) {
+                return 1;
             }
 
             $code = 400 === (int) $marker[0] ? 400 : 500;
-
-            # the source was replaced after the failure, e.g. while the failed request was running
-            if (($marker[1] ?? '') !== $this->getSourceRevision($pathInfo)) {
-                $filesystem->delete($markerPath);
-
-                return;
-            }
         } catch (LeagueFilesystemException) {
-            return;
+            return 1;
         }
 
         throw new ResponseException(self::MESSAGES[$code], $code, new InvalidStateException(sprintf(
