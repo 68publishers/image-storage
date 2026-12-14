@@ -39,6 +39,7 @@ use function array_filter;
 use function array_map;
 use function array_sum;
 use function constant;
+use function copy;
 use function defined;
 use function error_clear_last;
 use function error_get_last;
@@ -55,7 +56,9 @@ use function is_string;
 use function max;
 use function parse_url;
 use function sprintf;
+use function str_ends_with;
 use function stream_context_create;
+use function symlink;
 use function sys_get_temp_dir;
 use function tempnam;
 use function unlink;
@@ -432,13 +435,43 @@ final class ResourceFactory implements ResourceFactoryInterface
             $imagick->setBackgroundColor(new ImagickPixel('transparent'));
             # the coder as a prefix of the path, ImageMagick would choose it by the content (a file handle or setFormat()
             # with a file are detected again); the path was read by getimagesize(), it exists as it is
-            $imagick->readImage(self::IMAGE_TYPES[$type][0] . ':' . $filename);
+            $this->withPlainName($filename, static fn (string $path) => $imagick->readImage(self::IMAGE_TYPES[$type][0] . ':' . $path));
             $imagick->setImageType(defined(Imagick::class . '::IMGTYPE_TRUECOLORALPHA') ? Imagick::IMGTYPE_TRUECOLORALPHA : Imagick::IMGTYPE_TRUECOLORMATTE);
         } catch (ImagickException $e) {
             throw new NotReadableException(sprintf('Unable to read image from path (%s).', $location), 0, $e);
         }
 
         return $imagick;
+    }
+
+    /**
+     * ImageMagick reads "name[…]" as a frame or a size of the file "name" if it exists (also with the coder as a prefix),
+     * such a file is read through a symbolic link (or a copy) with a plain name.
+     *
+     * @param callable(string): mixed $read
+     *
+     * @throws ImagickException
+     */
+    private function withPlainName(string $filename, callable $read): void
+    {
+        if (!str_ends_with($filename, ']')) {
+            $read($filename);
+
+            return;
+        }
+
+        $alias = (string) tempnam(sys_get_temp_dir(), '68Publishers_ImageStorage');
+        @unlink($alias);
+
+        if (!@symlink($filename, $alias) && !@copy($filename, $alias)) {
+            throw new ImagickException(sprintf('Unable to read the file "%s" under a plain name.', $filename));
+        }
+
+        try {
+            $read($alias);
+        } finally {
+            @unlink($alias);
+        }
     }
 
     private function hasLimits(): bool
@@ -559,7 +592,7 @@ final class ResourceFactory implements ResourceFactoryInterface
 
         try {
             # in the format PHP detected, the same as the decoder
-            $imagick->pingImage(self::IMAGE_TYPES[$imageType][0] . ':' . $filename);
+            $this->withPlainName($filename, static fn (string $path) => $imagick->pingImage(self::IMAGE_TYPES[$imageType][0] . ':' . $path));
             $frames = $imagick->getNumberImages();
 
             if (0 >= $frames) {

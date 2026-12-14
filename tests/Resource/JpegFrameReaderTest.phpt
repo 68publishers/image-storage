@@ -1,5 +1,9 @@
 <?php
 
+/**
+ * @testCase
+ */
+
 declare(strict_types=1);
 
 namespace SixtyEightPublishers\ImageStorage\Tests\Resource;
@@ -10,6 +14,7 @@ use Tester\Assert;
 use Tester\TestCase;
 use function chr;
 use function file_put_contents;
+use function ini_set;
 use function memory_get_peak_usage;
 use function memory_get_usage;
 use function memory_reset_peak_usage;
@@ -99,12 +104,16 @@ final class JpegFrameReaderTest extends TestCase
         file_put_contents($filename, "\xFF\xD8" . str_repeat("\xFF", 16_000_000) . substr($images->jpegHeader(300, 200), 3));
         memory_reset_peak_usage();
         $memory = memory_get_usage();
+        # linear also without PCRE JIT (a quantified regular expression over the run of fill bytes is quadratic then);
+        # the method runs in its own process (@testCase), a pattern compiled before keeps its JIT
+        $jit = ini_set('pcre.jit', '0');
         $start = microtime(true);
 
         try {
             Assert::same([300, 200], JpegFrameReader::read($filename));
         } finally {
             unlink($filename);
+            ini_set('pcre.jit', (string) $jit);
         }
 
         $elapsed = microtime(true) - $start;

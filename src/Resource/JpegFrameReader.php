@@ -122,21 +122,24 @@ final class JpegFrameReader
     }
 
     /**
-     * The next marker is searched for in the whole buffer at once, a file can have megabytes of other bytes
-     * or of stuffed zeros before it.
+     * The next marker is searched for in the whole buffer at once (a file can have megabytes of other bytes or of stuffed zeros
+     * before it). The pattern has no quantifier: a run of fill bytes is matched by its last byte, in linear time also without
+     * PCRE JIT (a quantified run is quadratic then).
      *
      * @phpstan-impure
      */
     private function nextMarker(): ?int
     {
         while (true) {
-            # fill bytes 0xFF, then the marker; "FF 00" is a stuffed zero, not a marker
-            $found = preg_match('/\xFF+([^\x00\xFF])/', $this->buffer, $matches, PREG_OFFSET_CAPTURE, $this->offset);
+            $length = strlen($this->buffer);
+
+            # a fill byte 0xFF (the last of a run), then the marker; "FF 00" is a stuffed zero, not a marker
+            $found = preg_match('/\xFF[^\x00\xFF]/', $this->buffer, $matches, PREG_OFFSET_CAPTURE, $this->offset);
 
             if (1 === $found) {
-                $this->offset = $matches[1][1] + 1;
+                $this->offset = $matches[0][1] + 2;
 
-                return ord($matches[1][0]);
+                return ord($this->buffer[$matches[0][1] + 1]);
             }
 
             # an error of PCRE, the file is not read further
@@ -146,7 +149,7 @@ final class JpegFrameReader
 
             # a marker can continue in the next buffer after a fill byte at the end of this one; one byte is enough
             # (any number of fill bytes may precede a marker), and only a byte not read yet (the end of skipped data is not a fill byte)
-            $fillByte = $this->offset < strlen($this->buffer) && "\xFF" === $this->buffer[-1] ? "\xFF" : '';
+            $fillByte = $this->offset < $length && "\xFF" === $this->buffer[-1] ? "\xFF" : '';
 
             if (!$this->fill()) {
                 return null;

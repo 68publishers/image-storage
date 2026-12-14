@@ -171,9 +171,24 @@ Source images are checked before they are decoded, both when a file is uploaded 
 The type of the content is checked also without limits: `getimagesize()` must read the header, otherwise `UnreadableImageSizeException` is thrown,
 and the type it detects must be one of `SupportedType`, whatever the extension of the path says, otherwise `UnsupportedImageTypeException` is thrown.
 `SupportedType` has JPEG, PNG, GIF, WebP and AVIF by default; `SupportedType::setSupportedTypes()` replaces the list, so list the default types too to keep them.
-A type can be listed by any of its usual MIME types (e.g. `image/jpg`, `image/x-ms-bmp`). Only raster types are accepted: JPEG, PNG, GIF, WebP, AVIF, BMP, WBMP, ICO, PSD and TIFF;
-another type `getimagesize()` detects (e.g. SVG and HEIF since PHP 8.5) is refused also when it is listed.
+Only raster types are accepted, a type is listed by one of these MIME types:
+
+| Type | MIME types |
+|---|---|
+| JPEG | `image/jpeg`, `image/jpg`, `image/pjpeg` |
+| PNG | `image/png`, `image/x-png` |
+| GIF | `image/gif` |
+| WebP | `image/webp`, `image/x-webp` |
+| AVIF | `image/avif` |
+| BMP | `image/bmp`, `image/x-bmp`, `image/x-ms-bmp`, `image/ms-bmp` |
+| WBMP | `image/vnd.wap.wbmp` |
+| ICO | `image/vnd.microsoft.icon`, `image/x-icon` |
+| PSD | `image/psd`, `image/vnd.adobe.photoshop`, `image/x-photoshop` |
+| TIFF | `image/tiff` |
+
+Another type `getimagesize()` detects (e.g. SVG and HEIF since PHP 8.5) is refused also when it is listed.
 With the `imagick` drivers, ImageMagick reads the image (and pings it) with the coder of the detected type (`JPEG:<path>`), it would choose the coder by the content itself, also by bytes inside a segment of a JPEG.
+A file whose name ends with `]` is read through a temporary symbolic link (ImageMagick reads `photo.jpg[0]` as the first frame of `photo.jpg`).
 A source that is not a local file (a data URI or the content itself, accepted without limits only) can not be checked.
 
 The check of the limits does not decode pixels:
@@ -532,7 +547,8 @@ or PostgreSQL release the lock of a process that died). Without a lock, a reques
 concurrent requests without a lock may start the attempts again. The failures with the status 400 are remembered with or without a lock, a generation that ended with a fatal error reliably only with `lock_factory`: set both.
 A time in the marker later than the current time (e.g. a server with a clock ahead) is not used, the time of the file is.
 A generation deletes or replaces only its own marker (by the token), not the marker of a generation that started after its lock expired;
-a read and the following write or delete are not atomic, a marker written in between is lost and the attempts start again (up to two more generations).
+a read and the following write or delete are not atomic, a marker written in between is lost and the attempts start again (up to two more generations;
+every further race can start them again, so there is no fixed limit of the attempts).
 With a lock shared by all instances that takes a generation slower than the lock; without a lock, or with a lock store of each instance, it happens to concurrent requests.
 Version 2.1.0 does not read the markers of 2.1.1: it deletes them and generates the variant again, so while both versions run (a rolling deployment) or after going back to 2.1.0 a failed variant is generated again.
 

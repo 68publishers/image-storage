@@ -363,7 +363,7 @@ final class LocalImageServer implements ImageServerInterface
      * a generation that outlived its lock must not overwrite the marker of a newer one.
      *
      * A read and a write are not atomic (the filesystems have no conditional write), a marker written in between is lost and
-     * the attempts start again (up to two more generations). With a lock shared by all instances that takes a generation
+     * the attempts start again (up to two more generations, every further race can start them again). With a lock shared by all instances that takes a generation
      * slower than the lock; without a lock, or with a lock of each instance, it happens to concurrent requests.
      */
     private function replaceMarker(PathInfoInterface $pathInfo, string $expected, string $content): void
